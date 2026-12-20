@@ -3,6 +3,7 @@ name = "lowglaze"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight native texture painter for stylized and low-poly 3D models"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/san777bit/Lowglaze"
 
 [dependencies]
@@ -10,15 +11,18 @@ anyhow = "1"
 bytemuck = { version = "1.25", features = ["derive"] }
 eframe = { version = "0.38.1", features = ["persistence"] }
 egui_dock = { version = "0.23", features = ["serde"] }
-glam = "0.34"
+glam = { version = "0.34", features = ["bytemuck"] }
 gltf = { version = "1.4", features = ["names", "KHR_materials_unlit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ron = "0.12"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 # eframe 0.38 uses wgpu 30, keep both in step.
 wgpu = "30"
+zip = { version = "9.1", default-features = false }
 
 [dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
 pollster = "1"
 
 # Dependencies run optimized in debug builds, our own code stays quick to compile.

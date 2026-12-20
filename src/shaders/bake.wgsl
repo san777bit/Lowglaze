@@ -3,11 +3,18 @@ struct Out {
     @builtin(position) clip: vec4f,
     @location(0) position: vec3f,
     @location(1) normal: vec3f,
+    @location(2) @interpolate(flat) triangle: u32,
 }
 
 @vertex
-fn vs(@location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f) -> Out {
-    return Out(vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), position, normal);
+fn vs(
+    @builtin(vertex_index) index: u32,
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv: vec2f,
+) -> Out {
+    // Drawn without an index buffer, so every three vertices are one triangle.
+    return Out(vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), position, normal, index / 3u);
 }
 
 struct Maps {
@@ -17,7 +24,7 @@ struct Maps {
 
 @fragment
 fn fs(in: Out) -> Maps {
-    return Maps(vec4f(in.position, 1.0), vec4f(normalize(in.normal), 0.0));
+    return Maps(vec4f(in.position, f32(in.triangle) + 1.0), vec4f(normalize(in.normal), 0.0));
 }
 
 @group(0) @binding(0) var src_position: texture_2d<f32>;

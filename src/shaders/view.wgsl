@@ -33,7 +33,8 @@ fn to_srgb(c: vec3f) -> vec3f {
 
 @fragment
 fn fs(in: Out) -> @location(0) vec4f {
-    let srgb = textureSample(canvas, canvas_sampler, in.uv).rgb;
+    let painted = textureSample(canvas, canvas_sampler, in.uv);
+    let srgb = mix(vec3f(0.5), painted.rgb, painted.a);
     let to_eye = normalize(view.eye - in.position);
     var n = normalize(in.normal);
     if dot(n, to_eye) < 0.0 { n = -n; }

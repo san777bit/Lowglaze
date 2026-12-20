@@ -1,10 +1,14 @@
-// Brush: per texel distance to the stroke in 3D, limited to the listed tiles.
+// Brush and fill. Both compute a coverage per texel and apply it to one texture.
 struct Params {
     color: vec4f,       // sRGB encoded, alpha = opacity
     hardness: f32,
     segment_count: u32,
     tiles_per_side: u32,
     tile_size: u32,
+    mode: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
 }
 struct Segment {
     a: vec3f, radius_a: f32,
@@ -12,27 +16,47 @@ struct Segment {
     normal: vec3f, pad: f32,
 }
 const FRESH: u32 = 0x80000000u;
+const ERASE: u32 = 1u;
+const MASK: u32 = 2u;
 
-@group(0) @binding(0) var position_map: texture_2d<f32>;
+@group(0) @binding(0) var position_map: texture_2d<f32>;    // w = triangle index + 1
 @group(0) @binding(1) var normal_map: texture_2d<f32>;
 @group(0) @binding(2) var before: texture_2d<f32>;
-@group(0) @binding(3) var mask: texture_storage_2d<r32float, read_write>;
-@group(0) @binding(4) var canvas: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(3) var coverage: texture_storage_2d<r32float, read_write>;
+@group(0) @binding(4) var layer: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(5) var<uniform> params: Params;
 @group(0) @binding(6) var<storage, read> segments: array<Segment>;
 @group(0) @binding(7) var<storage, read> tiles: array<u32>;
+@group(0) @binding(8) var<storage, read> selected: array<u32>;   // one bit per triangle
+
+fn texel_of(id: vec3u) -> vec2i {
+    let tile = tiles[id.z] & ~FRESH;
+    let origin = vec2u(tile % params.tiles_per_side, tile / params.tiles_per_side) * params.tile_size;
+    return vec2i(origin + id.xy);
+}
+
+fn apply(texel: vec2i, cover: f32) {
+    let old = textureLoad(before, texel, 0);
+    let a = cover * params.color.a;
+    var out = old;
+    if params.mode == MASK {
+        out = vec4f(vec3f(mix(old.r, params.color.r, a)), 1.0);
+    } else if params.mode == ERASE {
+        out.a = old.a * (1.0 - a);
+    } else if a > 0.0 {
+        let alpha = a + old.a * (1.0 - a);
+        out = vec4f((params.color.rgb * a + old.rgb * old.a * (1.0 - a)) / alpha, alpha);
+    }
+    textureStore(layer, texel, out);
+}
 
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3u) {
-    let entry = tiles[id.z];
-    let tile = entry & ~FRESH;
-    let origin = vec2u(tile % params.tiles_per_side, tile / params.tiles_per_side) * params.tile_size;
-    let texel = vec2i(origin + id.xy);
-
-    // The mask keeps values of the previous stroke until a tile is touched again.
+fn brush(@builtin(global_invocation_id) id: vec3u) {
+    let texel = texel_of(id);
+    // Coverage keeps values of the previous stroke until a tile is touched again.
     var cover = 0.0;
-    if (entry & FRESH) == 0u {
-        cover = textureLoad(mask, texel).r;
+    if (tiles[id.z] & FRESH) == 0u {
+        cover = textureLoad(coverage, texel).r;
     }
     let p = textureLoad(position_map, texel, 0);
     if p.w > 0.0 {
@@ -51,7 +75,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
             }
         }
     }
-    textureStore(mask, texel, vec4f(cover, 0.0, 0.0, 0.0));
-    let old = textureLoad(before, texel, 0);
-    textureStore(canvas, texel, vec4f(mix(old.rgb, params.color.rgb, cover * params.color.a), old.a));
+    textureStore(coverage, texel, vec4f(cover, 0.0, 0.0, 0.0));
+    apply(texel, cover);
+}
+
+@compute @workgroup_size(8, 8)
+fn fill(@builtin(global_invocation_id) id: vec3u) {
+    let texel = texel_of(id);
+    let w = textureLoad(position_map, texel, 0).w;
+    var cover = 0.0;
+    if w > 0.0 {
+        let triangle = u32(w) - 1u;
+        cover = f32((selected[triangle / 32u] >> (triangle % 32u)) & 1u);
+    }
+    apply(texel, cover);
 }

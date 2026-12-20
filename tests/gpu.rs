@@ -2,14 +2,16 @@
 use glam::{UVec2, Vec2, Vec3};
 use lowglaze::{
     camera::Camera,
-    gpu::{Brush, Canvas, Gpu, Viewport},
+    gpu::{Canvas, Gpu, Paint, PaintMode, Target, Viewport},
+    layers::{Blend, LayerImage, LayerInfo},
     mesh::Mesh,
     primitives::{cube, uv_sphere},
+    regions::{Region, Regions},
     stroke::{Segment, Stroke},
 };
 use std::time::Instant;
 
-const RED: Brush = Brush { color: [255, 0, 0], opacity: 1.0, hardness: 0.9 };
+const RED: Paint = Paint { color: [255, 0, 0], opacity: 1.0, hardness: 0.9, mode: PaintMode::Paint };
 
 fn gpu() -> Gpu {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -87,7 +89,7 @@ fn undo_redo_restore_exact_pixels() {
     for p in [Vec3::X, Vec3::Z, Vec3::new(0.7, 0.0, 0.7)] {
         // Two batches in one stroke must undo together.
         canvas.paint(&gpu, &[dab(p, p, 0.3)], &RED);
-        canvas.paint(&gpu, &[dab(p + Vec3::Y * 0.2, p, 0.3)], &Brush { color: [0, 0, 255], opacity: 0.5, ..RED });
+        canvas.paint(&gpu, &[dab(p + Vec3::Y * 0.2, p, 0.3)], &Paint { color: [0, 0, 255], opacity: 0.5, ..RED });
         assert!(canvas.end_stroke(&gpu));
         states.push(canvas.read_image(&gpu).unwrap());
     }
@@ -109,7 +111,7 @@ fn opacity_is_capped_within_a_stroke() {
     let gpu = gpu();
     let mesh = Mesh::from(uv_sphere(1.0, 32, 16));
     let mut canvas = Canvas::new(&gpu, &mesh, 512, None);
-    let brush = Brush { color: [0, 0, 0], opacity: 0.5, hardness: 0.9 };
+    let brush = Paint { color: [0, 0, 0], opacity: 0.5, ..RED };
     for _ in 0..10 {
         canvas.paint(&gpu, &[dab(Vec3::X, Vec3::X, 0.3)], &brush);
     }
@@ -118,15 +120,122 @@ fn opacity_is_capped_within_a_stroke() {
     assert!(c.iter().all(|v| v.abs_diff(100) <= 1), "{c:?}");
 }
 
+fn layer(color: [u8; 4], mask: Option<u8>, opacity: f32, blend: Blend) -> LayerImage {
+    let image = |c| image::RgbaImage::from_pixel(1, 1, image::Rgba(c));
+    LayerImage {
+        info: LayerInfo { name: String::new(), visible: true, opacity, blend },
+        color: image(color),
+        mask: mask.map(|m| image([m, m, m, 255])),
+    }
+}
+
+/// Expected values are worked out by hand from the W3C compositing formulas.
+#[test]
+fn blend_modes() {
+    let gpu = gpu();
+    let mesh = Mesh::from(cube(2.0));
+    let base = || layer([100, 200, 50, 255], None, 1.0, Blend::Normal);
+    let top = [200, 100, 60, 255];
+    let cases = [
+        (Blend::Normal, 1.0, None, [200, 100, 60]),
+        (Blend::Normal, 0.5, None, [150, 150, 55]),
+        (Blend::Normal, 1.0, Some(0), [100, 200, 50]),
+        (Blend::Normal, 0.5, Some(128), [125, 175, 53]),
+        (Blend::Multiply, 1.0, None, [78, 78, 12]),
+        (Blend::Screen, 1.0, None, [222, 222, 98]),
+        (Blend::Overlay, 1.0, None, [157, 188, 24]),
+        (Blend::SoftLight, 1.0, None, [134, 191, 29]),
+        (Blend::Add, 1.0, None, [255, 255, 110]),
+        (Blend::Subtract, 1.0, None, [0, 100, 0]),
+        (Blend::Darken, 1.0, None, [100, 100, 50]),
+        (Blend::Lighten, 1.0, None, [200, 200, 60]),
+        (Blend::Color, 1.0, None, [228, 128, 88]),
+    ];
+    for (blend, opacity, mask, want) in cases {
+        let c = Canvas::from_layers(&gpu, &mesh, 512, &[base(), layer(top, mask, opacity, blend)], 1);
+        let got = c.pick(&gpu, Vec2::splat(0.5)).unwrap();
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1), "{blend:?}: {got:?}, expected {want:?}");
+    }
+    // Half transparent over nothing keeps its color.
+    let c = Canvas::from_layers(&gpu, &mesh, 512, &[layer([90, 60, 30, 128], None, 1.0, Blend::Multiply)], 0);
+    let p = c.read_image(&gpu).unwrap().get_pixel(9, 9).0;
+    assert!(p.iter().zip([90, 60, 30, 128]).all(|(a, b)| a.abs_diff(b) <= 1), "{p:?}");
+}
+
+/// Every kind of edit, then undo to the start and redo to the end.
+#[test]
+fn layer_edits_undo_and_redo() {
+    let gpu = gpu();
+    let mesh = Mesh::from(cube(2.0));
+    let regions = Regions::build(&mesh);
+    let face = regions.select(Region::Face, 0);
+    let mut c = Canvas::new(&gpu, &mesh, 512, None);
+    let center = (0..3).map(|j| mesh.uvs[mesh.indices[j] as usize]).sum::<Vec2>() / 3.0;
+    let mut states = vec![(c.read_image(&gpu).unwrap(), c.layers().len())];
+    type Edit<'a> = Box<dyn Fn(&mut Canvas) + 'a>;
+    let edits: Vec<Edit> = vec![
+        Box::new(|c| c.add_layer(&gpu)),
+        Box::new(|c| assert!(c.fill(&gpu, &mesh, &face, &RED))),
+        Box::new(|c| c.add_mask(&gpu, true)),
+        Box::new(|c| {
+            assert_eq!(c.target(), Target::Mask);
+            assert!(c.fill(&gpu, &mesh, &face, &Paint { mode: PaintMode::Erase, opacity: 0.5, ..RED }));
+        }),
+        Box::new(|c| {
+            let (id, old) = (c.layers()[1].id, c.layers()[1].info.clone());
+            c.set_info(&gpu, 1, LayerInfo { opacity: 0.5, ..old.clone() });
+            c.commit_info(id, old);
+        }),
+        Box::new(|c| c.duplicate_layer(&gpu)),
+        Box::new(|c| c.merge_down(&gpu)),
+        Box::new(|c| c.move_layer(&gpu, 1, 0)),
+        Box::new(|c| c.delete_layer(&gpu)),
+    ];
+    for e in &edits {
+        e(&mut c);
+        states.push((c.read_image(&gpu).unwrap(), c.layers().len()));
+    }
+    let reds: Vec<u8> =
+        states.iter().map(|(i, _)| i.get_pixel((center.x * 512.0) as u32, (center.y * 512.0) as u32).0[1]).collect();
+    // Green channel: gray 200, red 0, mask at half 100, opacity 0.5 150, two copies 112.
+    let want = [200, 200, 0, 0, 100, 150, 112, 112, 200, 200];
+    assert!(reds[..9].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2), "{reds:?}");
+    for s in states.iter().rev().skip(1) {
+        c.undo(&gpu);
+        assert!(c.read_image(&gpu).unwrap() == s.0 && c.layers().len() == s.1);
+    }
+    assert!(!c.can_undo());
+    for s in &states[1..] {
+        c.redo(&gpu);
+        assert!(c.read_image(&gpu).unwrap() == s.0 && c.layers().len() == s.1);
+    }
+}
+
+#[test]
+fn fill_stays_inside_the_face() {
+    let gpu = gpu();
+    let mesh = Mesh::from(cube(2.0));
+    let mut c = Canvas::new(&gpu, &mesh, 1024, None);
+    c.fill(&gpu, &mesh, &Regions::build(&mesh).select(Region::Island, 4), &RED);
+    let img = c.read_image(&gpu).unwrap();
+    for (i, t) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        let uv = t.iter().map(|&i| mesh.uvs[i as usize]).sum::<Vec2>() / 3.0 * 1024.0;
+        assert_eq!(is_red(img.get_pixel(uv.x as u32, uv.y as u32)), i / 2 == 2, "triangle {i}");
+    }
+}
+
 /// Saves a picture for a human and prints frame cost. Run with `--ignored --nocapture`.
 #[test]
 #[ignore]
 fn speed_100k_triangles_2k() {
     let gpu = gpu();
     let mesh = Mesh::from(uv_sphere(1.0, 320, 160));
-    println!("{} triangles", mesh.indices.len() / 3);
+    println!("{} triangles, 10 layers", mesh.indices.len() / 3);
     let t = Instant::now();
     let mut canvas = Canvas::new(&gpu, &mesh, 2048, None);
+    for _ in 1..10 {
+        canvas.add_layer(&gpu);
+    }
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     println!("prepare {:?}", t.elapsed());
     let size = UVec2::new(1600, 1000);

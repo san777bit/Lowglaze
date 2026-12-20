@@ -53,6 +53,28 @@ impl TileMap {
     }
 }
 
+/// Tiles that the listed triangles and their padding can touch.
+pub fn tiles_of(mesh: &Mesh, triangles: &[u32], resolution: u32) -> Vec<u32> {
+    let side = resolution.div_ceil(TILE);
+    let scale = resolution as f32 / TILE as f32;
+    let pad = Vec2::splat((PADDING + 1) as f32 / TILE as f32);
+    let mut used = vec![false; (side * side) as usize];
+    for &t in triangles {
+        let uv = [0, 1, 2].map(|j| mesh.uvs[mesh.indices[t as usize * 3 + j] as usize] * scale);
+        let lo = uv[0].min(uv[1]).min(uv[2]) - pad;
+        let hi = uv[0].max(uv[1]).max(uv[2]) + pad;
+        if !lo.is_finite() || !hi.is_finite() || hi.min_element() < 0.0 || lo.max_element() >= side as f32 {
+            continue;
+        }
+        for y in (lo.y.max(0.0) as u32)..=(hi.y as u32).min(side - 1) {
+            for x in (lo.x.max(0.0) as u32)..=(hi.x as u32).min(side - 1) {
+                used[(y * side + x) as usize] = true;
+            }
+        }
+    }
+    (0..side * side).filter(|&i| used[i as usize]).collect()
+}
+
 fn clip(input: &[(Vec2, Vec3)], out: &mut Vec<(Vec2, Vec3)>, dist: impl Fn(Vec2) -> f32) {
     out.clear();
     for (i, &b) in input.iter().enumerate() {

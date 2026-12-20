@@ -1,0 +1,31 @@
+[package]
+name = "lowglaze"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight native texture painter for stylized and low-poly 3D models"
+repository = "https://github.com/san777bit/Lowglaze"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1.25", features = ["derive"] }
+eframe = { version = "0.38.1", features = ["persistence"] }
+egui_dock = { version = "0.23", features = ["serde"] }
+glam = "0.34"
+gltf = { version = "1.4", features = ["names", "KHR_materials_unlit"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+# eframe 0.38 uses wgpu 30, keep both in step.
+wgpu = "30"
+
+[dev-dependencies]
+pollster = "1"
+
+# Dependencies run optimized in debug builds, our own code stays quick to compile.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

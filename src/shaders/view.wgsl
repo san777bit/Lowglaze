@@ -10,9 +10,6 @@ struct View {
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var canvas: texture_2d<f32>;
 @group(0) @binding(2) var canvas_sampler: sampler;
-@group(0) @binding(3) var selection: texture_2d<f32>;
-
-const SELECTED = vec3f(1.0, 0.55, 0.15);
 
 struct Out {
     @builtin(position) clip: vec4f,
@@ -37,8 +34,7 @@ fn to_srgb(c: vec3f) -> vec3f {
 @fragment
 fn fs(in: Out) -> @location(0) vec4f {
     let painted = textureSample(canvas, canvas_sampler, in.uv);
-    let picked = textureSample(selection, canvas_sampler, in.uv).r;
-    let srgb = mix(mix(vec3f(0.5), painted.rgb, painted.a), SELECTED, picked * 0.4);
+    let srgb = mix(vec3f(0.5), painted.rgb, painted.a);
     let to_eye = normalize(view.eye - in.position);
     var n = normalize(in.normal);
     if dot(n, to_eye) < 0.0 { n = -n; }

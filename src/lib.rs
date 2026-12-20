@@ -1,11 +1,13 @@
 pub mod app;
 pub mod bvh;
 pub mod camera;
+pub mod edges;
 pub mod gpu;
 pub mod keymap;
 pub mod layers;
 pub mod mesh;
 pub mod palette;
+pub mod picking;
 pub mod primitives;
 pub mod project;
 pub mod regions;

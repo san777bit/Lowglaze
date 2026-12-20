@@ -1,14 +1,16 @@
 //! Window, panels and input.
 use crate::{
     camera::Camera,
-    gpu::{Canvas, FlatView, Gpu, Paint, PaintMode, Target, Viewport, Wire},
+    edges::Edges,
+    gpu::{Canvas, FlatView, Gpu, LineDraw, Lines, Paint, PaintMode, Target, Tip, Viewport, Wire},
     keymap::{self, Action, Keymap},
     layers::{Blend, LayerInfo},
     mesh::{self, Mesh},
     palette::{self, Palette},
+    picking::{self, Centers},
     primitives, project,
     regions::{Region, Regions},
-    selection::{self, Selection},
+    selection::{Change, Selection},
     stroke::{FlatStroke, Stroke},
     uv::{self, View2d},
 };
@@ -70,6 +72,78 @@ enum Tool {
     Select,
 }
 
+/// How the select tool takes triangles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectMode {
+    /// A click takes the region under the cursor, a drag draws a box.
+    Pick,
+    /// Painting with a circle.
+    Brush,
+}
+
+/// When the 3D view shows the mesh edges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireMode {
+    Off,
+    Select,
+    Always,
+}
+
+impl WireMode {
+    const ALL: [(Self, &'static str); 3] =
+        [(Self::Off, "Off"), (Self::Select, "While selecting"), (Self::Always, "Always")];
+}
+
+/// The view a press happened in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Surface,
+    Flat,
+}
+
+/// A press of the select tool that is going on.
+struct SelectDrag {
+    pane: Pane,
+    start: egui::Pos2,
+    last: egui::Pos2,
+    change: Change,
+    /// Far enough from the start to be a box, not a click.
+    moved: bool,
+}
+
+/// Brush presets: name, tip, hardness, grain, grain size.
+const BRUSHES: [(&str, Tip, f32, f32, f32); 7] = [
+    ("Round", Tip::Round, 0.6, 0.0, 0.25),
+    ("Hard", Tip::Round, 1.0, 0.0, 0.25),
+    ("Soft", Tip::Round, 0.0, 0.0, 0.25),
+    ("Square", Tip::Square, 0.8, 0.0, 0.25),
+    ("Pixel", Tip::Square, 1.0, 0.0, 0.25),
+    ("Chalk", Tip::Round, 0.85, 0.45, 0.22),
+    ("Spray", Tip::Round, 0.3, 0.7, 0.05),
+];
+
+const SELECTED: [f32; 4] = [1.0, 0.6, 0.1, 1.0];
+const SELECTED_EDGES: [f32; 4] = [1.0, 0.6, 0.1, 0.55];
+const HOVERED: [f32; 4] = [1.0, 1.0, 1.0, 0.85];
+const WIRE: [f32; 4] = [0.04, 0.04, 0.06, 0.55];
+
+/// Lines that show a set of triangles.
+struct Marks {
+    /// Border on the model.
+    outline: Lines,
+    /// Shape edges inside the set, on the model.
+    inner: Lines,
+    /// Border in UV.
+    uv_outline: Lines,
+}
+
+/// The region under the cursor of the select tool.
+struct Hover {
+    region: Region,
+    triangle: usize,
+    marks: Marks,
+}
+
 fn default_palette() -> Palette {
     let colors = [
         0x1b1b24, 0x4a4e69, 0x8d99ae, 0xedf2f4, 0x5c3a21, 0x9c6644, 0xd6a36a, 0xf2d6b3, 0x7a1f2b, 0xd65c3a, 0xf2a541,
@@ -87,6 +161,15 @@ struct Document {
     selection: Selection,
     /// UV edges for the 2D view.
     wire: Option<Wire>,
+    edges: Edges,
+    uv_edges: Edges,
+    /// Edges that show the shape, without the diagonals of flat faces.
+    shape: Vec<u32>,
+    /// The shape edges, for the 3D view.
+    wire3d: Lines,
+    centers: Centers,
+    /// Outline of the selection.
+    marks: Marks,
     mesh: Mesh,
     canvas: Canvas,
     center: Vec3,
@@ -98,11 +181,23 @@ struct Document {
 impl Document {
     fn new(gpu: &Gpu, name: String, mesh: Mesh, canvas: Canvas) -> Self {
         let b = mesh.bounds();
+        let regions = Regions::build(&mesh);
+        let edges = Edges::surface(&mesh);
+        let shape = edges.shape(&mesh);
+        let selection = Selection::new(mesh.indices.len() / 3);
+        let uv_edges = Edges::uv(&mesh);
+        let marks = Marks::new(gpu, &mesh, &edges, &uv_edges, &shape, &selection);
         Self {
             name,
             path: None,
-            regions: Regions::build(&mesh),
-            selection: Selection::new(mesh.indices.len() / 3),
+            wire3d: Lines::surface(gpu, &mesh, &edges.ends(&shape)),
+            centers: Centers::new(&mesh),
+            marks,
+            edges,
+            uv_edges,
+            shape,
+            regions,
+            selection,
             wire: Wire::new(gpu, &mesh),
             canvas,
             mesh,
@@ -110,6 +205,28 @@ impl Document {
             radius: (b.max - b.min).length() * 0.5,
             dirty: false,
         }
+    }
+}
+
+impl Marks {
+    fn new(gpu: &Gpu, mesh: &Mesh, edges: &Edges, uv_edges: &Edges, shape: &[u32], set: &Selection) -> Self {
+        let inside = |t: u32| set.contains(t);
+        if set.is_empty() {
+            return Self {
+                outline: Lines::new(gpu, &[]),
+                inner: Lines::new(gpu, &[]),
+                uv_outline: Lines::new(gpu, &[]),
+            };
+        }
+        Self {
+            outline: Lines::surface(gpu, mesh, &edges.ends(&edges.outline(inside))),
+            inner: Lines::surface(gpu, mesh, &edges.ends(&edges.within(shape, inside))),
+            uv_outline: Lines::uv(gpu, mesh, &uv_edges.ends(&uv_edges.outline(inside))),
+        }
+    }
+
+    fn of(gpu: &Gpu, doc: &Document, set: &Selection) -> Self {
+        Self::new(gpu, &doc.mesh, &doc.edges, &doc.uv_edges, &doc.shape, set)
     }
 }
 
@@ -127,6 +244,14 @@ pub struct App {
     paint: Paint,
     tool: Tool,
     region: Region,
+    select_mode: SelectMode,
+    /// Box and brush selection also take faces hidden behind others.
+    through: bool,
+    wire_mode: WireMode,
+    selecting: Option<SelectDrag>,
+    hover: Option<Hover>,
+    /// A view set the hover this frame.
+    hover_seen: bool,
     palette: Palette,
     radius_px: f32,
     lit: bool,
@@ -183,9 +308,15 @@ impl App {
             show_wire: true,
             doc,
             camera: Camera::default(),
-            paint: Paint { color: [214, 92, 58], opacity: 1.0, hardness: 0.6, mode: PaintMode::Paint },
+            paint: Paint::solid([214, 92, 58], 0.6),
             tool: Tool::Brush,
             region: Region::Face,
+            select_mode: SelectMode::Pick,
+            through: false,
+            wire_mode: WireMode::Select,
+            selecting: None,
+            hover: None,
+            hover_seen: false,
             palette,
             old_info: None,
             title: String::new(),
@@ -216,6 +347,8 @@ impl App {
 
     fn set_document(&mut self, doc: Document) {
         self.stroke = None;
+        self.selecting = None;
+        self.hover = None;
         self.old_info = None;
         self.doc = doc;
     }
@@ -371,26 +504,188 @@ impl App {
         self.doc.dirty |= self.doc.canvas.fill(&self.gpu, &self.doc.mesh, &triangles, &paint);
     }
 
-    /// Click with the select tool. Shift adds, Ctrl removes, a click on nothing clears.
-    fn select_at(&mut self, triangle: Option<usize>, modifiers: egui::Modifiers) {
-        let change = if modifiers.shift {
-            selection::Change::Add
-        } else if modifiers.command {
-            selection::Change::Remove
-        } else {
-            selection::Change::Replace
-        };
+    /// Click with the select tool. A click on nothing clears, unless it adds or removes.
+    fn select_at(&mut self, triangle: Option<usize>, change: Change) {
         let triangles = triangle.map(|t| self.doc.regions.select(self.region, t)).unwrap_or_default();
-        if triangles.is_empty() && change != selection::Change::Replace {
+        self.select(change, &triangles);
+    }
+
+    /// Changes the selection by whole regions around the given triangles.
+    fn select(&mut self, change: Change, triangles: &[u32]) {
+        if triangles.is_empty() && change != Change::Replace {
             return;
         }
+        let triangles = self.doc.regions.expand(self.region, triangles);
         self.edit_selection(|s| s.apply(change, &triangles));
     }
 
     fn edit_selection(&mut self, change: impl FnOnce(&mut Selection)) {
         self.finish_edits();
+        let before = self.doc.selection.clone();
         change(&mut self.doc.selection);
-        self.doc.canvas.set_selection(&self.gpu, &self.doc.selection);
+        if self.doc.selection != before {
+            self.doc.canvas.set_selection(&self.gpu, &self.doc.selection);
+            self.doc.marks = Marks::of(&self.gpu, &self.doc, &self.doc.selection);
+        }
+    }
+
+    fn grow_selection(&mut self, grow: bool) {
+        let s = &self.doc.selection;
+        let (change, triangles) =
+            if grow { (Change::Add, self.doc.regions.grow(s)) } else { (Change::Remove, self.doc.regions.rim(s)) };
+        self.edit_selection(|s| s.apply(change, &triangles));
+    }
+
+    /// Shift adds, Ctrl removes.
+    fn change_of(modifiers: egui::Modifiers) -> Change {
+        if modifiers.shift {
+            Change::Add
+        } else if modifiers.command {
+            Change::Remove
+        } else {
+            Change::Replace
+        }
+    }
+
+    /// The triangle under a point of a view.
+    fn triangle_at(&self, pane: Pane, rect: egui::Rect, pos: egui::Pos2) -> Option<usize> {
+        let size = Vec2::new(rect.width(), rect.height());
+        let local = Vec2::new(pos.x - rect.min.x, pos.y - rect.min.y);
+        match pane {
+            Pane::Surface => self.doc.mesh.raycast(self.camera.eye(), self.camera.ray(local, size)).map(|h| h.triangle),
+            Pane::Flat => uv::triangle_at(&self.doc.mesh, self.view2d.to_uv(local, size)),
+        }
+    }
+
+    /// Triangles whose centers are in the box between two points of a view.
+    fn triangles_in_box(&self, pane: Pane, rect: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Vec<u32> {
+        let size = Vec2::new(rect.width(), rect.height());
+        let area = egui::Rect::from_two_pos(a, b).translate(-rect.min.to_vec2());
+        match pane {
+            Pane::Surface => {
+                let inside = |p: Vec2| area.contains(egui::pos2(p.x, p.y));
+                self.doc.centers.in_view(&self.doc.mesh, &self.camera, size, self.through, inside)
+            }
+            Pane::Flat => {
+                let lo = self.view2d.to_uv(Vec2::new(area.min.x, area.min.y), size);
+                let hi = self.view2d.to_uv(Vec2::new(area.max.x, area.max.y), size);
+                self.doc.centers.in_uv(|uv| uv.cmpge(lo).all() && uv.cmple(hi).all())
+            }
+        }
+    }
+
+    /// Triangles the selection brush reaches when it moves from `a` to `b`.
+    fn triangles_under_brush(&self, pane: Pane, rect: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> Vec<u32> {
+        let size = Vec2::new(rect.width(), rect.height());
+        let local = |p: egui::Pos2| Vec2::new(p.x - rect.min.x, p.y - rect.min.y);
+        let (la, lb, r) = (local(a), local(b), self.radius_px);
+        let mut out = match pane {
+            Pane::Surface => {
+                let inside = |p: Vec2| picking::segment_distance(p, la, lb) <= r;
+                self.doc.centers.in_view(&self.doc.mesh, &self.camera, size, self.through, inside)
+            }
+            Pane::Flat => {
+                let (ua, ub) = (self.view2d.to_uv(la, size), self.view2d.to_uv(lb, size));
+                let r = r / self.view2d.zoom;
+                self.doc.centers.in_uv(|uv| picking::segment_distance(uv, ua, ub) <= r)
+            }
+        };
+        // A face larger than the brush counts too.
+        out.extend(self.triangle_at(pane, rect, b).map(|t| t as u32));
+        out
+    }
+
+    /// Press, move and release of the select tool.
+    fn select_input(&mut self, pane: Pane, rect: egui::Rect, event: &egui::Event, may_start: bool) {
+        match *event {
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
+                if may_start =>
+            {
+                let mut change = Self::change_of(modifiers);
+                if self.select_mode == SelectMode::Brush {
+                    if change == Change::Replace {
+                        self.edit_selection(Selection::clear);
+                        change = Change::Add;
+                    }
+                    let reached = self.triangles_under_brush(pane, rect, pos, pos);
+                    self.select(change, &reached);
+                }
+                self.selecting = Some(SelectDrag { pane, start: pos, last: pos, change, moved: false });
+            }
+            egui::Event::PointerMoved(pos) => {
+                let Some(drag) = self.selecting.as_mut().filter(|d| d.pane == pane) else { return };
+                let from = std::mem::replace(&mut drag.last, pos);
+                drag.moved |= drag.start.distance(pos) > 4.0;
+                if self.select_mode == SelectMode::Brush && from != pos {
+                    let change = drag.change;
+                    let reached = self.triangles_under_brush(pane, rect, from, pos);
+                    self.select(change, &reached);
+                }
+            }
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } => {
+                let Some(drag) = self.selecting.take_if(|d| d.pane == pane) else { return };
+                if self.select_mode == SelectMode::Brush {
+                    return;
+                }
+                if drag.moved {
+                    let reached = self.triangles_in_box(pane, rect, drag.start, pos);
+                    self.select(drag.change, &reached);
+                } else {
+                    let t = self.triangle_at(pane, rect, drag.start);
+                    self.select_at(t, drag.change);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Outlines the region under the cursor while the select tool waits for a click.
+    fn hover_input(&mut self, pane: Pane, rect: egui::Rect, response: &egui::Response) {
+        let waiting = self.tool == Tool::Select && self.select_mode == SelectMode::Pick && self.selecting.is_none();
+        let Some(pos) = response.hover_pos().filter(|_| waiting) else { return };
+        self.hover_seen = true;
+        let Some(triangle) = self.triangle_at(pane, rect, pos) else {
+            self.hover = None;
+            return;
+        };
+        if self.hover.as_ref().is_some_and(|h| h.region == self.region && h.triangle == triangle) {
+            return;
+        }
+        let mut set = Selection::new(self.doc.mesh.indices.len() / 3);
+        set.apply(Change::Replace, &self.doc.regions.select(self.region, triangle));
+        let marks = Marks::of(&self.gpu, &self.doc, &set);
+        self.hover = Some(Hover { region: self.region, triangle, marks });
+    }
+
+    /// Box of the select tool.
+    fn select_box(&self, ui: &egui::Ui, pane: Pane, rect: egui::Rect) {
+        let Some(drag) = self.selecting.as_ref().filter(|d| d.pane == pane && d.moved) else { return };
+        if self.select_mode != SelectMode::Pick {
+            return;
+        }
+        let area = egui::Rect::from_two_pos(drag.start, drag.last);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(area, 0.0, egui::Color32::from_white_alpha(18));
+        painter.rect_stroke(area, 0.0, (1.0, egui::Color32::from_black_alpha(140)), egui::StrokeKind::Outside);
+        painter.rect_stroke(area, 0.0, (1.0, egui::Color32::WHITE), egui::StrokeKind::Inside);
+    }
+
+    fn wire_shown(&self) -> bool {
+        match self.wire_mode {
+            WireMode::Off => false,
+            WireMode::Select => self.tool == Tool::Select,
+            WireMode::Always => true,
+        }
+    }
+
+    fn toggle_wire(&mut self) {
+        self.wire_mode = if self.wire_shown() {
+            WireMode::Off
+        } else if self.tool == Tool::Select {
+            WireMode::Select
+        } else {
+            WireMode::Always
+        };
     }
 
     fn end_stroke(&mut self) {
@@ -439,6 +734,9 @@ impl App {
             Action::SelectAll => self.edit_selection(Selection::select_all),
             Action::InvertSelection => self.edit_selection(Selection::invert),
             Action::ClearSelection => self.edit_selection(Selection::clear),
+            Action::GrowSelection => self.grow_selection(true),
+            Action::ShrinkSelection => self.grow_selection(false),
+            Action::Wireframe => self.toggle_wire(),
             Action::SmallerBrush => self.radius_px /= 1.15,
             Action::LargerBrush => self.radius_px *= 1.15,
             Action::FrameModel => self.frame_model(),
@@ -450,7 +748,7 @@ impl App {
     }
 
     fn set_tool(&mut self, tool: Tool) {
-        if self.stroke.is_none() {
+        if self.stroke.is_none() && self.selecting.is_none() {
             self.tool = tool;
         }
     }
@@ -610,22 +908,20 @@ impl App {
             ui.label(RichText::new(format!("#{r:02x}{g:02x}{b:02x}")).monospace());
         });
         ui.add_space(6.0);
-        if matches!(self.tool, Tool::Fill | Tool::Select) {
-            ui.label(if self.tool == Tool::Fill { "Fill" } else { "Select" });
-            for (region, name) in Region::ALL {
-                ui.radio_value(&mut self.region, region, name);
+        match self.tool {
+            Tool::Select => self.select_options(ui),
+            Tool::Fill => {
+                ui.label("Fill");
+                for (region, name) in Region::ALL {
+                    ui.radio_value(&mut self.region, region, name);
+                }
             }
-            if self.tool == Tool::Select {
-                ui.label(RichText::new("Shift + click adds, Ctrl + click removes, click on nothing clears").weak());
-            }
-        } else {
-            ui.label("Size");
-            ui.add(egui::Slider::new(&mut self.radius_px, RADIUS).logarithmic(true).fixed_decimals(0));
-            ui.label("Hardness");
-            ui.add(egui::Slider::new(&mut self.paint.hardness, 0.0..=1.0).fixed_decimals(2));
+            Tool::Brush | Tool::Eraser => self.brush_options(ui),
         }
-        ui.label("Opacity");
-        ui.add(egui::Slider::new(&mut self.paint.opacity, 0.01..=1.0).fixed_decimals(2));
+        if self.tool != Tool::Select {
+            ui.label("Opacity");
+            ui.add(egui::Slider::new(&mut self.paint.opacity, 0.01..=1.0).fixed_decimals(2));
+        }
         ui.separator();
         self.selection_section(ui);
         ui.separator();
@@ -653,6 +949,62 @@ impl App {
         });
     }
 
+    fn brush_options(&mut self, ui: &mut egui::Ui) {
+        ui.label("Brushes");
+        ui.horizontal_wrapped(|ui| {
+            for (name, tip, hardness, grain, grain_scale) in BRUSHES {
+                let p = &self.paint;
+                let on = p.tip == tip && p.hardness == hardness && p.grain == grain && p.grain_scale == grain_scale;
+                if ui.selectable_label(on, name).clicked() {
+                    self.paint = Paint { tip, hardness, grain, grain_scale, ..self.paint };
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.label("Size");
+        ui.add(egui::Slider::new(&mut self.radius_px, RADIUS).logarithmic(true).fixed_decimals(0));
+        ui.horizontal(|ui| {
+            ui.label("Tip");
+            ui.selectable_value(&mut self.paint.tip, Tip::Round, "Round");
+            ui.selectable_value(&mut self.paint.tip, Tip::Square, "Square")
+                .on_hover_text("Faces the camera in the 3D view");
+        });
+        ui.label("Hardness");
+        ui.add(egui::Slider::new(&mut self.paint.hardness, 0.0..=1.0).fixed_decimals(2));
+        ui.label("Grain").on_hover_text("Breaks the dab into grain, like chalk or spray");
+        ui.add(egui::Slider::new(&mut self.paint.grain, 0.0..=0.9).fixed_decimals(2));
+        if self.paint.grain > 0.0 {
+            ui.label("Grain size");
+            ui.add(egui::Slider::new(&mut self.paint.grain_scale, 0.02..=1.0).logarithmic(true).fixed_decimals(2));
+        }
+    }
+
+    fn select_options(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.select_mode, SelectMode::Pick, "Click / box")
+                .on_hover_text("A click takes the region under the cursor, a drag draws a box");
+            ui.selectable_value(&mut self.select_mode, SelectMode::Brush, "Brush")
+                .on_hover_text("Paint the selection with a circle");
+        });
+        ui.add_space(4.0);
+        ui.label("Select by");
+        for (region, name) in Region::ALL {
+            ui.radio_value(&mut self.region, region, name);
+        }
+        if self.select_mode == SelectMode::Brush {
+            ui.label("Size");
+            ui.add(egui::Slider::new(&mut self.radius_px, RADIUS).logarithmic(true).fixed_decimals(0));
+        }
+        ui.checkbox(&mut self.through, "Through the model")
+            .on_hover_text("Box and brush in the 3D view also take faces hidden behind others");
+        let mut wire = self.wire_mode != WireMode::Off;
+        let hint = self.keys_text(ui.ctx(), Action::Wireframe);
+        if ui.checkbox(&mut wire, "Show wireframe").on_hover_text(hint).changed() {
+            self.wire_mode = if wire { WireMode::Select } else { WireMode::Off };
+        }
+        ui.label(RichText::new("Shift adds, Ctrl removes, a click on nothing clears").weak());
+    }
+
     fn selection_section(&mut self, ui: &mut egui::Ui) {
         let (count, total) = (self.doc.selection.count(), self.doc.mesh.indices.len() / 3);
         ui.label(if count == 0 {
@@ -667,6 +1019,14 @@ impl App {
                 let hint = format!("{} ({})", action.title(), self.keys_text(ui.ctx(), action));
                 let on = action != Action::ClearSelection || count > 0;
                 if ui.add_enabled(on, egui::Button::new(label)).on_hover_text(hint).clicked() {
+                    self.run(action);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            for (label, action) in [("Grow", Action::GrowSelection), ("Shrink", Action::ShrinkSelection)] {
+                let hint = format!("{} ({})", action.title(), self.keys_text(ui.ctx(), action));
+                if ui.add_enabled(count > 0, egui::Button::new(label)).on_hover_text(hint).clicked() {
                     self.run(action);
                 }
             }
@@ -871,7 +1231,7 @@ impl App {
 
     /// Brush circle at the cursor, or where F started to change the size.
     fn brush_cursor(&self, ui: &egui::Ui, rect: egui::Rect, response: &egui::Response) {
-        if matches!(self.tool, Tool::Fill | Tool::Select) {
+        if self.tool == Tool::Fill || (self.tool == Tool::Select && self.select_mode == SelectMode::Pick) {
             return;
         }
         let cursor = self.resize_anchor.or(response.hover_pos());
@@ -917,6 +1277,16 @@ impl App {
     }
 
     fn view_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let hint = self.keys_text(ui.ctx(), Action::Wireframe);
+            ui.label("Wireframe").on_hover_text(hint);
+            let name = WireMode::ALL.iter().find(|m| m.0 == self.wire_mode).map_or("", |m| m.1);
+            egui::ComboBox::from_id_salt("wire").selected_text(name).show_ui(ui, |ui| {
+                for (mode, name) in WireMode::ALL {
+                    ui.selectable_value(&mut self.wire_mode, mode, name);
+                }
+            });
+        });
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let pixels = Self::view_pixels(ui, rect);
         if pixels.min_element() == 0 {
@@ -933,10 +1303,21 @@ impl App {
         }
         self.view_input(ui, &response, rect);
 
-        self.viewport.render(&self.gpu, &self.doc.canvas, &self.camera, self.lit);
+        let ppp = ui.ctx().pixels_per_point();
+        let mut overlay = Vec::new();
+        if self.wire_shown() {
+            overlay.push(LineDraw { lines: &self.doc.wire3d, color: WIRE, width: ppp });
+        }
+        overlay.push(LineDraw { lines: &self.doc.marks.inner, color: SELECTED_EDGES, width: 1.5 * ppp });
+        overlay.push(LineDraw { lines: &self.doc.marks.outline, color: SELECTED, width: 3.0 * ppp });
+        if let Some(h) = &self.hover {
+            overlay.push(LineDraw { lines: &h.marks.outline, color: HOVERED, width: 2.0 * ppp });
+        }
+        self.viewport.render(&self.gpu, &self.doc.canvas, &self.camera, self.lit, &overlay);
         let full = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
         ui.painter().image(self.view_id, rect, full, egui::Color32::WHITE);
         self.brush_cursor(ui, rect, &response);
+        self.select_box(ui, Pane::Surface, rect);
     }
 
     fn view_input(&mut self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
@@ -964,21 +1345,26 @@ impl App {
             let color = hit.and_then(|h| self.doc.canvas.pick(&self.gpu, self.doc.mesh.hit_uv(&h)));
             self.paint.color = color.unwrap_or(self.paint.color);
         }
+        self.hover_input(Pane::Surface, rect, response);
 
         // Painting: use every cursor event of the frame, so fast curves stay smooth.
         let mut segments = Vec::new();
         let mut finish = false;
         for e in &events {
+            if self.tool == Tool::Select {
+                let press = matches!(*e, egui::Event::PointerButton { pressed: true, button: PointerButton::Primary, modifiers, .. }
+                    if self.may_start(response, modifiers));
+                self.select_input(Pane::Surface, rect, e, press);
+                continue;
+            }
             let pos = match *e {
                 egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
                     if self.may_start(response, modifiers) =>
                 {
-                    if matches!(self.tool, Tool::Fill | Tool::Select) {
+                    if self.tool == Tool::Fill {
                         let hit = self.doc.mesh.raycast(self.camera.eye(), self.camera.ray(local(pos), size));
-                        match (self.tool, hit) {
-                            (Tool::Select, h) => self.select_at(h.map(|h| h.triangle), modifiers),
-                            (_, Some(h)) => self.fill(h.triangle),
-                            _ => {}
+                        if let Some(h) = hit {
+                            self.fill(h.triangle);
                         }
                         continue;
                     }
@@ -1057,10 +1443,15 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         let origin = self.view2d.to_screen(Vec2::ZERO, size) * ppp;
         let wire = self.doc.wire.as_ref().filter(|_| self.show_wire);
-        self.flat.render(&self.gpu, &self.doc.canvas, wire, origin, self.view2d.zoom * ppp);
+        let mut overlay = vec![LineDraw { lines: &self.doc.marks.uv_outline, color: SELECTED, width: 3.0 * ppp }];
+        if let Some(h) = &self.hover {
+            overlay.push(LineDraw { lines: &h.marks.uv_outline, color: HOVERED, width: 2.0 * ppp });
+        }
+        self.flat.render(&self.gpu, &self.doc.canvas, wire, origin, self.view2d.zoom * ppp, &overlay);
         let full = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
         ui.painter().image(self.flat_id, rect, full, egui::Color32::WHITE);
         self.brush_cursor(ui, rect, &response);
+        self.select_box(ui, Pane::Flat, rect);
     }
 
     fn flat_input(&mut self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect) {
@@ -1082,21 +1473,25 @@ impl App {
             let color = self.doc.canvas.pick(&self.gpu, to_uv(&self.view2d, p));
             self.paint.color = color.unwrap_or(self.paint.color);
         }
+        self.hover_input(Pane::Flat, rect, response);
 
         let resolution = self.doc.canvas.resolution as f32;
         let mut segments = Vec::new();
         let mut finish = false;
         for e in &events {
+            if self.tool == Tool::Select {
+                let press = matches!(*e, egui::Event::PointerButton { pressed: true, button: PointerButton::Primary, modifiers, .. }
+                    if self.may_start(response, modifiers));
+                self.select_input(Pane::Flat, rect, e, press);
+                continue;
+            }
             let pos = match *e {
                 egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
                     if self.may_start(response, modifiers) =>
                 {
-                    if matches!(self.tool, Tool::Fill | Tool::Select) {
-                        let triangle = uv::triangle_at(&self.doc.mesh, to_uv(&self.view2d, pos));
-                        match (self.tool, triangle) {
-                            (Tool::Select, t) => self.select_at(t, modifiers),
-                            (_, Some(t)) => self.fill(t),
-                            _ => {}
+                    if self.tool == Tool::Fill {
+                        if let Some(t) = uv::triangle_at(&self.doc.mesh, to_uv(&self.view2d, pos)) {
+                            self.fill(t);
                         }
                         continue;
                     }
@@ -1146,12 +1541,20 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        self.hover_seen = false;
         egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
         egui::Panel::bottom("status").show(ui, |ui| ui.label(RichText::new(&self.status).small()));
         let mut dock = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
         let style = egui_dock::Style::from_egui(ui.style());
         DockArea::new(&mut dock).style(style).show_inside(ui, &mut Tabs(self));
         self.dock = dock;
+        if !self.hover_seen {
+            self.hover = None;
+        }
+        // A press whose view went away before the release.
+        if !ctx.input(|i| i.pointer.primary_down()) && !ctx.input(|i| i.pointer.any_released()) {
+            self.selecting = None;
+        }
         self.keys_window(&ctx);
     }
 

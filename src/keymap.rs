@@ -23,6 +23,9 @@ pub enum Action {
     SelectAll,
     InvertSelection,
     ClearSelection,
+    GrowSelection,
+    ShrinkSelection,
+    Wireframe,
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -30,7 +33,7 @@ const CTRL_SHIFT: Modifiers = CTRL.plus(Modifiers::SHIFT);
 const NONE: Modifiers = Modifiers::NONE;
 
 /// Action, name in the settings file, title, default keys. Same order as the enum.
-const TABLE: [(Action, &str, &str, Modifiers, Key); 19] = [
+const TABLE: [(Action, &str, &str, Modifiers, Key); 22] = [
     (Action::Open, "open", "Open", CTRL, Key::O),
     (Action::Save, "save", "Save", CTRL, Key::S),
     (Action::SaveAs, "save_as", "Save as", CTRL_SHIFT, Key::S),
@@ -50,6 +53,9 @@ const TABLE: [(Action, &str, &str, Modifiers, Key); 19] = [
     (Action::SelectAll, "select_all", "Select all", NONE, Key::A),
     (Action::InvertSelection, "invert_selection", "Invert selection", CTRL, Key::I),
     (Action::ClearSelection, "clear_selection", "Clear selection", Modifiers::ALT, Key::A),
+    (Action::GrowSelection, "grow_selection", "Grow selection", NONE, Key::Plus),
+    (Action::ShrinkSelection, "shrink_selection", "Shrink selection", NONE, Key::Minus),
+    (Action::Wireframe, "wireframe", "Wireframe", Modifiers::SHIFT, Key::W),
 ];
 
 impl Action {

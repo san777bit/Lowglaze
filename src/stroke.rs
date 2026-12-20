@@ -12,6 +12,9 @@ pub struct Segment {
     pub radius_b: f32,
     pub normal: [f32; 3],
     pub _pad: f32,
+    /// Camera right, so that a square tip faces the camera.
+    pub right: [f32; 3],
+    pub _pad2: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -41,6 +44,7 @@ impl Stroke {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let right = (cam.rotation() * Vec3::X).to_array();
         for i in 1..=steps {
             let p = from.lerp(pos, i as f32 / steps as f32);
             let next = mesh.raycast(cam.eye(), cam.ray(p, size)).map(|h| {
@@ -57,6 +61,8 @@ impl Stroke {
                     radius_b: c.radius,
                     normal: c.normal.to_array(),
                     _pad: 0.0,
+                    right,
+                    _pad2: 0.0,
                 });
             }
             self.contact = next;
@@ -86,6 +92,8 @@ impl FlatStroke {
             radius_b: radius,
             normal: [0.0; 3],
             _pad: 0.0,
+            right: [1.0, 0.0, 0.0],
+            _pad2: 0.0,
         })
     }
 }

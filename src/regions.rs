@@ -1,6 +1,6 @@
 //! Groups of triangles that a fill can cover.
-use crate::mesh::Mesh;
-use std::collections::HashMap;
+use crate::{mesh::Mesh, selection::Selection};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Region {
@@ -23,6 +23,9 @@ pub struct Regions {
     face: Vec<u32>,
     island: Vec<u32>,
     part: Vec<u32>,
+    /// Welded point of every triangle corner.
+    corners: Vec<u32>,
+    points: usize,
 }
 
 impl Regions {
@@ -74,7 +77,55 @@ impl Regions {
                 others.push((i, v, w));
             }
         }
-        Self { face: face.labels(), island: island.labels(), part: part.labels() }
+        let corners = mesh.indices.iter().map(|&i| point[i as usize]).collect();
+        Self { face: face.labels(), island: island.labels(), part: part.labels(), corners, points: points.len() }
+    }
+
+    /// Labels of every triangle. None for `All`, which is one region.
+    pub fn labels(&self, region: Region) -> Option<&[u32]> {
+        match region {
+            Region::Face => Some(&self.face),
+            Region::Island => Some(&self.island),
+            Region::Part => Some(&self.part),
+            Region::All => None,
+        }
+    }
+
+    /// The given triangles and every triangle in a region with one of them.
+    pub fn expand(&self, region: Region, triangles: &[u32]) -> Vec<u32> {
+        if triangles.is_empty() {
+            return Vec::new();
+        }
+        let Some(labels) = self.labels(region) else { return (0..self.face.len() as u32).collect() };
+        let wanted: HashSet<u32> = triangles.iter().map(|&t| labels[t as usize]).collect();
+        (0..labels.len() as u32).filter(|&t| wanted.contains(&labels[t as usize])).collect()
+    }
+
+    fn touched_points(&self, selection: &Selection, selected: bool) -> Vec<bool> {
+        let mut touched = vec![false; self.points];
+        for (t, c) in self.corners.as_chunks::<3>().0.iter().enumerate() {
+            if selection.contains(t as u32) == selected {
+                c.iter().for_each(|&p| touched[p as usize] = true);
+            }
+        }
+        touched
+    }
+
+    /// Triangles that share a point with the selection: the selection grown by one ring.
+    pub fn grow(&self, selection: &Selection) -> Vec<u32> {
+        let touched = self.touched_points(selection, true);
+        let triangles = self.corners.as_chunks::<3>().0.iter().enumerate();
+        triangles.filter(|(_, c)| c.iter().any(|&p| touched[p as usize])).map(|(t, _)| t as u32).collect()
+    }
+
+    /// Selected triangles that share a point with an unselected one: what shrinking takes away.
+    pub fn rim(&self, selection: &Selection) -> Vec<u32> {
+        let touched = self.touched_points(selection, false);
+        let triangles = self.corners.as_chunks::<3>().0.iter().enumerate();
+        triangles
+            .filter(|(t, c)| selection.contains(*t as u32) && c.iter().any(|&p| touched[p as usize]))
+            .map(|(t, _)| t as u32)
+            .collect()
     }
 
     pub fn select(&self, region: Region, triangle: usize) -> Vec<u32> {
@@ -128,6 +179,22 @@ mod tests {
         assert_eq!(r.select(Region::Island, 5), [4, 5]);
         assert_eq!(r.select(Region::Part, 5).len(), 12);
         assert_eq!(r.select(Region::All, 5).len(), 12);
+        assert_eq!(r.expand(Region::Face, &[5, 0]), [0, 1, 4, 5]);
+        assert!(r.expand(Region::Face, &[]).is_empty());
+    }
+
+    #[test]
+    fn grow_and_shrink() {
+        use crate::selection::Change;
+        let mesh = Mesh::from(cube(2.0));
+        let r = Regions::build(&mesh);
+        let mut s = Selection::new(12);
+        s.apply(Change::Replace, &r.select(Region::Face, 0));
+        // A cube face touches every face but the opposite one.
+        assert_eq!(r.grow(&s).len(), 10);
+        assert_eq!(r.rim(&s).len(), 2);
+        s.select_all();
+        assert!(r.rim(&s).is_empty(), "nothing outside");
     }
 
     #[test]

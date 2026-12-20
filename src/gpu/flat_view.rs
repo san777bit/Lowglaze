@@ -1,4 +1,7 @@
-use super::{view, Canvas, Gpu, CANVAS_FORMAT};
+use super::{
+    lines::{self, LineDraw, LineParams},
+    view, Canvas, Gpu, CANVAS_FORMAT,
+};
 use crate::{mesh::Mesh, uv};
 use bytemuck::{bytes_of, cast_slice, Pod, Zeroable};
 use glam::{UVec2, Vec2};
@@ -68,7 +71,28 @@ impl FlatView {
     }
 
     /// `origin` is where UV (0, 0) lands and `zoom` the pixels per UV unit, both in view pixels.
-    pub fn render(&self, gpu: &Gpu, canvas: &Canvas, wire: Option<&Wire>, origin: Vec2, zoom: f32) {
+    /// `overlay` lines are in UV space and go over the wire.
+    pub fn render(
+        &self,
+        gpu: &Gpu,
+        canvas: &Canvas,
+        wire: Option<&Wire>,
+        origin: Vec2,
+        zoom: f32,
+        overlay: &[LineDraw],
+    ) {
+        let line_params = LineParams {
+            view_proj: [0.0; 16],
+            eye: [0.0; 3],
+            bias: 0.0,
+            origin: origin.to_array(),
+            zoom,
+            width: 1.0,
+            size: self.size.as_vec2().to_array(),
+            pad: [0.0; 2],
+            color: [0.0; 4],
+        };
+        let line_groups = lines::prepare(gpu, &gpu.lines_2d, overlay, line_params);
         let params = FlatParams {
             origin: origin.to_array(),
             zoom,
@@ -84,7 +108,6 @@ impl FlatView {
                 params.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&canvas.texture_view()),
                 wgpu::BindingResource::Sampler(&gpu.sampler),
-                wgpu::BindingResource::TextureView(&canvas.selection_view()),
             ],
         );
         let lines = gpu.bind(gpu.flat_wire.get_bind_group_layout(0), &[params.as_entire_binding()]);
@@ -113,6 +136,7 @@ impl FlatView {
                 pass.set_vertex_buffer(0, w.buffer.slice(..));
                 pass.draw(0..w.count, 0..1);
             }
+            lines::draw(&mut pass, &gpu.lines_2d, overlay, &line_groups);
         }
         gpu.submit(enc);
     }

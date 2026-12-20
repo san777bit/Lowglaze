@@ -109,8 +109,7 @@ fn select_limits_painting() {
     h.drop_at(egui::pos2(inside, y));
     h.run_steps(3);
     assert!(h.query_by_label("Selection: 2 of 12 triangles").is_some());
-    let tinted = pixel(&mut h, inside);
-    assert!(tinted != before[0] && pixel(&mut h, outside) == before[1], "only the selection is tinted");
+    assert_eq!([pixel(&mut h, inside), pixel(&mut h, outside)], before, "an outline, no tint");
 
     press(&mut h, Modifiers::NONE, Key::B);
     h.hover_at(egui::pos2(inside - 20.0, y));
@@ -123,12 +122,42 @@ fn select_limits_painting() {
     }
     h.drop_at(egui::pos2(outside + 20.0, y));
     h.run_steps(3);
-    assert!(pixel(&mut h, inside) != tinted, "selected island painted");
+    assert!(pixel(&mut h, inside) != before[0], "selected island painted");
     assert_eq!(pixel(&mut h, outside), before[1], "other island untouched");
     if let Some(path) = std::env::var_os("LOWGLAZE_SHOT_SELECT") {
         h.render().unwrap().save(path).unwrap();
     }
 
+    press(&mut h, Modifiers::ALT, Key::A);
+    assert!(h.query_by_label("Selection: none").is_some());
+}
+
+/// A drag with the select tool draws a box, Grow adds the ring around the selection.
+#[test]
+fn box_select_and_grow() {
+    let _gpu = serial();
+    let mut h = harness();
+    let left = h.get_by_label("UV wireframe").rect().left();
+    press(&mut h, Modifiers::NONE, Key::W);
+    // Over the centers of the first two islands.
+    let (from, to) = (egui::pos2(left + 30.0, 250.0), egui::pos2(left + 240.0, 340.0));
+    h.hover_at(from);
+    h.run_steps(2);
+    h.drag_at(from);
+    h.run_steps(2);
+    for i in 1..=8 {
+        h.hover_at(from + (to - from) * (i as f32 / 8.0));
+        h.run_steps(1);
+    }
+    h.drop_at(to);
+    h.run_steps(3);
+    assert!(h.query_by_label("Selection: 4 of 12 triangles").is_some());
+    click(&mut h, "Grow");
+    assert!(h.query_by_label("Selection: 4 of 12 triangles").is_none(), "grew");
+    click(&mut h, "Shrink");
+    if let Some(path) = std::env::var_os("LOWGLAZE_SHOT_BOX") {
+        h.render().unwrap().save(path).unwrap();
+    }
     press(&mut h, Modifiers::ALT, Key::A);
     assert!(h.query_by_label("Selection: none").is_some());
 }

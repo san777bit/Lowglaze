@@ -2,7 +2,8 @@
 use glam::{UVec2, Vec2, Vec3};
 use lowglaze::{
     camera::Camera,
-    gpu::{Canvas, FlatView, Gpu, Paint, PaintMode, Target, Viewport, Wire},
+    edges::Edges,
+    gpu::{Canvas, FlatView, Gpu, LineDraw, Lines, Paint, PaintMode, Target, Tip, Viewport, Wire},
     layers::{Blend, LayerImage, LayerInfo},
     mesh::Mesh,
     primitives::{cube, uv_sphere},
@@ -12,7 +13,7 @@ use lowglaze::{
 };
 use std::time::Instant;
 
-const RED: Paint = Paint { color: [255, 0, 0], opacity: 1.0, hardness: 0.9, mode: PaintMode::Paint };
+const RED: Paint = Paint::solid([255, 0, 0], 0.9);
 
 fn gpu() -> Gpu {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -34,6 +35,8 @@ fn dab(p: Vec3, normal: Vec3, radius: f32) -> Segment {
         radius_b: radius,
         normal: normal.to_array(),
         _pad: 0.0,
+        right: [1.0, 0.0, 0.0],
+        _pad2: 0.0,
     }
 }
 
@@ -261,17 +264,17 @@ fn flat_view_shows_texture_and_wire() {
     let wire = Wire::new(&gpu, &mesh).unwrap();
     let view = FlatView::new(&gpu, UVec2::splat(256));
     // The texture square in the middle half of the view.
-    view.render(&gpu, &c, Some(&wire), Vec2::splat(64.0), 128.0);
+    view.render(&gpu, &c, Some(&wire), Vec2::splat(64.0), 128.0, &[]);
     let img = view.read_image(&gpu).unwrap();
     assert_eq!(img.get_pixel(10, 10).0, [33, 36, 41, 255], "background");
     assert_eq!(img.get_pixel(64 + 64, 64 + 1).0, [200, 200, 200, 255], "plain texture between islands");
     // The left border of the first island, at u = 0.02.
-    let orange = |x: u32| {
+    let cyan = |x: u32| {
         let [r, g, b, _] = img.get_pixel(x, 64 + 20).0;
-        r > 220 && g < 190 && b < 120
+        r < 150 && g > 170 && b > 200
     };
-    assert!((64..=68).any(orange), "no island border");
-    assert!(!orange(64 + 20), "border inside the island");
+    assert!((64..=68).any(cyan), "no island border");
+    assert!(!cyan(64 + 20), "border inside the island");
 }
 
 /// With a selection, the 3D and the 2D brush change only the selected triangles and their padding.
@@ -309,20 +312,54 @@ fn selection_limits_the_brush() {
     assert!(!is_red(img.get_pixel(right + 14, center(0).1)), "past the padding");
     assert!(!is_red(img.get_pixel(center(4).0, center(4).1)), "other island");
 
-    // The map for the views follows the selection.
+    // The 2D view outlines the selection and leaves its inside alone.
     let view = FlatView::new(&gpu, UVec2::splat(512));
-    let tint = |c: &Canvas| {
-        view.render(&gpu, c, None, Vec2::ZERO, 512.0);
-        view.read_image(&gpu).unwrap().get_pixel(center(4).0, center(4).1).0
+    let edges = Edges::uv(&mesh);
+    sel.apply(Change::Replace, &regions.select(Region::Face, 8)); // the face of triangle 8, at cell 4
+    let inside = |t: u32| sel.contains(t);
+    let outline = Lines::uv(&gpu, &mesh, &edges.ends(&edges.outline(inside)));
+    assert_eq!(outline.len(), 4);
+    let shot = |overlay: &[LineDraw]| {
+        view.render(&gpu, &c, None, Vec2::ZERO, 512.0, overlay);
+        view.read_image(&gpu).unwrap()
     };
-    let plain = tint(&c);
-    sel.apply(Change::Add, &regions.select(Region::Face, 8)); // the face of triangle 8, at cell 4
-    c.set_selection(&gpu, &sel);
-    let picked = tint(&c);
-    assert!(picked[0] > plain[0] && picked[2] < plain[2], "{plain:?} -> {picked:?}");
-    sel.clear();
-    c.set_selection(&gpu, &sel);
-    assert_eq!(tint(&c), plain);
+    let plain = shot(&[]);
+    let marked = shot(&[LineDraw { lines: &outline, color: [1.0, 0.6, 0.1, 1.0], width: 3.0 }]);
+    let (x, y) = center(4);
+    assert_eq!(marked.get_pixel(x, y), plain.get_pixel(x, y), "no tint inside");
+    let left = (0..6).map(|j| mesh.uvs[mesh.indices[24 + j] as usize].x * 512.0).fold(512.0, f32::min);
+    let orange = |p: &image::Rgba<u8>| p.0[0] > 230 && (130..190).contains(&p.0[1]) && p.0[2] < 60;
+    assert!(orange(marked.get_pixel(left.round() as u32, y)), "{:?}", marked.get_pixel(left as u32, y));
+    assert!(!orange(plain.get_pixel(left.round() as u32, y)));
+}
+
+/// A square tip reaches the corners a round one misses, grain leaves gaps.
+#[test]
+fn brush_tips_and_grain() {
+    let gpu = gpu();
+    let mesh = Mesh::from(cube(2.0));
+    let mut c = Canvas::new(&gpu, &mesh, 512, None);
+    let dot = |c: &mut Canvas, paint: &Paint| {
+        let s = FlatStroke::default().move_to(Vec2::new(100.0, 100.0), 20.0).unwrap();
+        c.paint_flat(&gpu, &[s], paint);
+        c.end_stroke(&gpu);
+        let img = c.read_image(&gpu).unwrap();
+        c.undo(&gpu);
+        img
+    };
+    let hard = Paint { hardness: 1.0, ..RED };
+    let round = dot(&mut c, &hard);
+    let square = dot(&mut c, &Paint { tip: Tip::Square, ..hard });
+    let corner = (117, 117);
+    assert!(is_red(round.get_pixel(100, 100)) && !is_red(round.get_pixel(corner.0, corner.1)));
+    assert!(is_red(square.get_pixel(corner.0, corner.1)), "square corner");
+    assert!(!is_red(square.get_pixel(122, 100)), "square edge");
+
+    let grainy = dot(&mut c, &Paint { grain: 0.5, grain_scale: 0.2, ..hard });
+    let inside = (88..112).flat_map(|y| (88..112).map(move |x| (x, y)));
+    let red = inside.clone().filter(|&(x, y)| is_red(grainy.get_pixel(x, y))).count();
+    let all = inside.count();
+    assert!(red > all / 10 && red < all * 9 / 10, "{red} of {all}");
 }
 
 /// Saves a picture for a human and prints frame cost. Run with `--ignored --nocapture`.
@@ -342,11 +379,25 @@ fn speed_100k_triangles_2k() {
     let t = Instant::now();
     let wire = Wire::new(&gpu, &mesh).unwrap();
     println!("UV wire {:?}", t.elapsed());
+    let t = Instant::now();
+    let regions = Regions::build(&mesh);
+    let edges = Edges::surface(&mesh);
+    let uv_edges = Edges::uv(&mesh);
+    let shape = edges.shape(&mesh);
+    println!("regions and edges {:?}", t.elapsed());
+    let mut sel = Selection::new(mesh.indices.len() / 3);
+    sel.apply(Change::Replace, &regions.select(Region::Part, 0)[..50_000]);
+    let t = Instant::now();
+    let inside = |t: u32| sel.contains(t);
+    let outline = Lines::surface(&gpu, &mesh, &edges.ends(&edges.outline(inside)));
+    let inner = Lines::surface(&gpu, &mesh, &edges.ends(&edges.within(&shape, inside)));
+    let uv_outline = Lines::uv(&gpu, &mesh, &uv_edges.ends(&uv_edges.outline(inside)));
+    println!("selection marks {:?} ({} + {} + {} lines)", t.elapsed(), outline.len(), inner.len(), uv_outline.len());
     let flat = FlatView::new(&gpu, UVec2::new(1000, 1000));
     let mut times = Vec::new();
     for i in 0..60 {
         let t = Instant::now();
-        flat.render(&gpu, &canvas, Some(&wire), Vec2::splat(40.0 - i as f32), 920.0 + i as f32 * 8.0);
+        flat.render(&gpu, &canvas, Some(&wire), Vec2::splat(40.0 - i as f32), 920.0 + i as f32 * 8.0, &[]);
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         times.push(t.elapsed().as_secs_f32() * 1000.0);
     }
@@ -366,7 +417,7 @@ fn speed_100k_triangles_2k() {
             let t = Instant::now();
             let segments = stroke.move_to(&mesh, &cam, pos, size.as_vec2(), radius);
             canvas.paint(&gpu, &segments, &RED);
-            view.render(&gpu, &canvas, &cam, true);
+            view.render(&gpu, &canvas, &cam, true, &[]);
             gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             times.push(t.elapsed().as_secs_f32() * 1000.0);
         }

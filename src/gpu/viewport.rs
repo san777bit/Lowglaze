@@ -1,4 +1,7 @@
-use super::{view, Canvas, Gpu, CANVAS_FORMAT, DEPTH_FORMAT, SAMPLES};
+use super::{
+    lines::{self, LineDraw, LineParams},
+    view, Canvas, Gpu, CANVAS_FORMAT, DEPTH_FORMAT, SAMPLES,
+};
 use crate::camera::Camera;
 use bytemuck::{bytes_of, Pod, Zeroable};
 use glam::{UVec2, Vec3};
@@ -49,9 +52,23 @@ impl Viewport {
         gpu.read(&self.resolved, UVec2::ZERO, self.size)
     }
 
-    pub fn render(&self, gpu: &Gpu, canvas: &Canvas, camera: &Camera, lit: bool) {
+    /// Draws the model, then the lines over it.
+    pub fn render(&self, gpu: &Gpu, canvas: &Canvas, camera: &Camera, lit: bool, overlay: &[LineDraw]) {
+        let view_proj = camera.view_proj(self.size.as_vec2()).to_cols_array();
+        let line_params = LineParams {
+            view_proj,
+            eye: camera.eye().to_array(),
+            bias: 0.002,
+            origin: [0.0; 2],
+            zoom: 0.0,
+            width: 1.0,
+            size: self.size.as_vec2().to_array(),
+            pad: [0.0; 2],
+            color: [0.0; 4],
+        };
+        let line_groups = lines::prepare(gpu, &gpu.lines_3d, overlay, line_params);
         let params = ViewParams {
-            view_proj: camera.view_proj(self.size.as_vec2()).to_cols_array(),
+            view_proj,
             eye: camera.eye().to_array(),
             lit: lit as u32 as f32,
             right: (camera.rotation() * Vec3::X).to_array(),
@@ -66,7 +83,6 @@ impl Viewport {
                 params.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&canvas.texture_view()),
                 wgpu::BindingResource::Sampler(&gpu.sampler),
-                wgpu::BindingResource::TextureView(&canvas.selection_view()),
             ],
         );
         let resolved = self.texture_view();
@@ -91,6 +107,7 @@ impl Viewport {
             pass.set_pipeline(&gpu.view);
             pass.set_bind_group(0, &group, &[]);
             canvas.draw(&mut pass);
+            lines::draw(&mut pass, &gpu.lines_3d, overlay, &line_groups);
         }
         gpu.submit(enc);
     }

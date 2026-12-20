@@ -28,7 +28,10 @@ struct PaintParams {
     tile_size: u32,
     mode: u32,
     limit: u32,
-    pad: [u32; 2],
+    tip: u32,
+    grain: f32,
+    grain_scale: f32,
+    pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -46,12 +49,31 @@ pub enum PaintMode {
     Erase,
 }
 
+/// Shape of the brush tip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tip {
+    Round,
+    /// Square in the 2D view, square facing the camera on the surface.
+    Square,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Paint {
     pub color: [u8; 3],
     pub opacity: f32,
     pub hardness: f32,
     pub mode: PaintMode,
+    pub tip: Tip,
+    /// 0: solid. Higher values break the dab into more and more grain.
+    pub grain: f32,
+    /// Size of the grain, relative to the brush radius.
+    pub grain_scale: f32,
+}
+
+impl Paint {
+    pub const fn solid(color: [u8; 3], hardness: f32) -> Self {
+        Self { color, opacity: 1.0, hardness, mode: PaintMode::Paint, tip: Tip::Round, grain: 0.0, grain_scale: 0.25 }
+    }
 }
 
 /// What the brush changes in the active layer.
@@ -143,8 +165,6 @@ pub struct Canvas {
     /// One bit per selected triangle, at least one word.
     selection: wgpu::Buffer,
     limited: bool,
-    /// 1 on texels the selection lets through, for the views.
-    selection_map: wgpu::Texture,
     /// Tiles reached by the current stroke.
     touched: Vec<bool>,
     undo: VecDeque<Step>,
@@ -199,7 +219,6 @@ impl Canvas {
             result: layer_texture(gpu, "result", resolution),
             selection: gpu.upload(&[0; 4], BufferUsages::STORAGE),
             limited: false,
-            selection_map: layer_texture(gpu, "selection", resolution),
             undo: VecDeque::new(),
             redo: Vec::new(),
         };
@@ -345,7 +364,10 @@ impl Canvas {
             tile_size: TILE,
             mode,
             limit: self.limited as u32,
-            pad: [0; 2],
+            tip: (paint.tip == Tip::Square) as u32,
+            grain: paint.grain,
+            grain_scale: paint.grain_scale,
+            pad: [0; 3],
         };
         let params = gpu.upload(bytes_of(&params), BufferUsages::UNIFORM);
         let tile_buffer = gpu.upload(cast_slice(&list), BufferUsages::STORAGE);
@@ -400,40 +422,6 @@ impl Canvas {
     pub fn set_selection(&mut self, gpu: &Gpu, selection: &Selection) {
         self.limited = !selection.is_empty();
         self.selection = gpu.upload(cast_slice(selection.bits()), BufferUsages::STORAGE);
-        let all: Vec<u32> = (0..self.tiles.side * self.tiles.side).collect();
-        let params = PaintParams {
-            color: [0.0; 4],
-            hardness: 0.0,
-            segment_count: 0,
-            tiles_per_side: self.tiles.side,
-            tile_size: TILE,
-            mode: 0,
-            limit: self.limited as u32,
-            pad: [0; 2],
-        };
-        let params = gpu.upload(bytes_of(&params), BufferUsages::UNIFORM);
-        let tiles = gpu.upload(cast_slice(&all), BufferUsages::STORAGE);
-        let (positions, map) = (view(&self.position_map), view(&self.selection_map));
-        let items = [
-            (0, Tex(&positions)),
-            (4, Tex(&map)),
-            (5, params.as_entire_binding()),
-            (7, tiles.as_entire_binding()),
-            (8, self.selection.as_entire_binding()),
-        ];
-        let group = gpu.bind_at(gpu.select_map.get_bind_group_layout(0), &items);
-        let mut enc = gpu.encoder();
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&gpu.select_map);
-            pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(TILE / 8, TILE / 8, all.len() as u32);
-        }
-        gpu.submit(enc);
-    }
-
-    pub fn selection_view(&self) -> wgpu::TextureView {
-        view(&self.selection_map)
     }
 
     // ---- Compositing ----

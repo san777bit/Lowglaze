@@ -2,9 +2,9 @@
 
 Lightweight native texture painter for stylized and low-poly 3D models. Rust + wgpu, Windows first. Early development.
 
-**Works now:** open GLB/glTF, paint on the model across UV seams, undo/redo, layers with masks and 10 blend modes, fill by face, UV island or part, palettes (.hex, .gpl), color picking, 512 to 4096 textures, movable panels, project files, PNG export.
+**Works now:** open GLB/glTF, paint on the model across UV seams, 2D texture view with UV wireframe where you can paint too, undo/redo, layers with masks and 10 blend modes, fill by face, UV island or part, face selection that limits painting, palettes (.hex, .gpl), color picking, 512 to 4096 textures, movable panels, project files, PNG export.
 
-**Planned:** UV editor, height and normal painting, baking, smart masks, OBJ and FBX.
+**Planned:** UV seams, unwrapping and packing, height and normal painting, baking, smart masks, OBJ and FBX.
 
 ## Build
 
@@ -23,13 +23,15 @@ GPU tests need a graphics card.
 | Input | Action |
 |---|---|
 | Left mouse | Paint |
-| Middle mouse, Alt + left | Orbit |
+| Middle mouse, Alt + left | Orbit, pan in the 2D view |
 | Shift + middle | Pan |
 | Wheel | Zoom |
 | Hold F, `[` `]` | Brush size |
-| B, E, G | Brush, eraser, fill |
+| B, E, G, W | Brush, eraser, fill, select faces |
+| A, Alt+A, Ctrl+I | Select all, clear, invert selection |
+| Shift / Ctrl + click (select) | Add to / remove from selection |
 | S | Pick color |
-| Home | Frame model |
+| Home | Frame model and texture |
 | L | Lighting |
 | Ctrl+O, Ctrl+E | Open model or project, export PNG |
 | Ctrl+S, Ctrl+Shift+S | Save project, save as |

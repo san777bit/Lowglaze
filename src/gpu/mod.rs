@@ -1,8 +1,10 @@
-//! Everything that runs on the GPU: surface maps, brush, undo, 3D view.
+//! Everything that runs on the GPU: surface maps, brush, undo, 3D and 2D views.
 mod canvas;
+mod flat_view;
 mod viewport;
 
 pub use canvas::{Canvas, Layer, Paint, PaintMode, Target};
+pub use flat_view::{FlatView, Wire};
 pub use viewport::Viewport;
 
 use bytemuck::{Pod, Zeroable};
@@ -33,11 +35,15 @@ pub struct Gpu {
     bake: wgpu::RenderPipeline,
     dilate: wgpu::ComputePipeline,
     brush: wgpu::ComputePipeline,
+    brush_flat: wgpu::ComputePipeline,
     fill: wgpu::ComputePipeline,
+    select_map: wgpu::ComputePipeline,
     clear: wgpu::ComputePipeline,
     add_layer: wgpu::ComputePipeline,
     resolve: wgpu::ComputePipeline,
     view: wgpu::RenderPipeline,
+    flat_image: wgpu::RenderPipeline,
+    flat_wire: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
 }
 
@@ -54,15 +60,20 @@ impl Gpu {
             stencil: Default::default(),
             bias: Default::default(),
         };
+        let (flat_image, flat_wire) = flat_view::pipelines(&device);
         Self {
             bake: render_pipeline(&device, &bake, &[Format::Rgba32Float, Format::Rgba16Float], None, 1),
             dilate: compute_pipeline(&device, &bake, "dilate"),
             brush: compute_pipeline(&device, &paint, "brush"),
+            brush_flat: compute_pipeline(&device, &paint, "brush_flat"),
             fill: compute_pipeline(&device, &paint, "fill"),
+            select_map: compute_pipeline(&device, &paint, "select_map"),
             clear: compute_pipeline(&device, &composite, "clear"),
             add_layer: compute_pipeline(&device, &composite, "add_layer"),
             resolve: compute_pipeline(&device, &composite, "resolve"),
             view: render_pipeline(&device, &view, &[CANVAS_FORMAT], Some(depth), SAMPLES),
+            flat_image,
+            flat_wire,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,

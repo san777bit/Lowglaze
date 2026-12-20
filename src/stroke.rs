@@ -1,4 +1,4 @@
-//! Turns cursor movement into brush capsules on the surface.
+//! Turns cursor movement into brush capsules: on the surface in 3D, on the texture in 2D.
 use crate::{camera::Camera, mesh::Mesh};
 use glam::{Vec2, Vec3};
 
@@ -65,6 +65,31 @@ impl Stroke {
     }
 }
 
+/// Brush capsules in texel space, for painting in the 2D view.
+#[derive(Default)]
+pub struct FlatStroke {
+    last: Option<(Vec2, f32)>,
+}
+
+impl FlatStroke {
+    /// Advances to `texel` with the given radius in texels.
+    pub fn move_to(&mut self, texel: Vec2, radius: f32) -> Option<Segment> {
+        let (from, from_radius) = self.last.unwrap_or((texel, radius));
+        if self.last.is_some() && from == texel {
+            return None;
+        }
+        self.last = Some((texel, radius));
+        Some(Segment {
+            a: from.extend(0.0).to_array(),
+            radius_a: from_radius,
+            b: texel.extend(0.0).to_array(),
+            radius_b: radius,
+            normal: [0.0; 3],
+            _pad: 0.0,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +114,15 @@ mod tests {
         let mesh = Mesh::from(uv_sphere(1.0, 16, 8));
         let hits = Stroke::default().move_to(&mesh, &Camera::default(), Vec2::ONE, Vec2::new(800.0, 600.0), 20.0);
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn flat_stroke_joins_moves() {
+        let mut s = FlatStroke::default();
+        let first = s.move_to(Vec2::new(5.0, 5.0), 3.0).unwrap();
+        assert_eq!((first.a, first.b), ([5.0, 5.0, 0.0], [5.0, 5.0, 0.0]));
+        assert!(s.move_to(Vec2::new(5.0, 5.0), 3.0).is_none());
+        let next = s.move_to(Vec2::new(9.0, 5.0), 2.0).unwrap();
+        assert_eq!((next.a, next.radius_a, next.b, next.radius_b), (first.b, 3.0, [9.0, 5.0, 0.0], 2.0));
     }
 }

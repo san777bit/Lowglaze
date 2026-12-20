@@ -1,4 +1,5 @@
 // Brush and fill. Both compute a coverage per texel and apply it to one texture.
+// The selection map is written here too.
 struct Params {
     color: vec4f,       // sRGB encoded, alpha = opacity
     hardness: f32,
@@ -6,7 +7,7 @@ struct Params {
     tiles_per_side: u32,
     tile_size: u32,
     mode: u32,
-    pad0: u32,
+    limit: u32,         // 1: only selected triangles change
     pad1: u32,
     pad2: u32,
 }
@@ -35,6 +36,19 @@ fn texel_of(id: vec3u) -> vec2i {
     return vec2i(origin + id.xy);
 }
 
+fn is_selected(w: f32) -> bool {
+    if w <= 0.0 {
+        return false;
+    }
+    let triangle = u32(w) - 1u;
+    return ((selected[triangle / 32u] >> (triangle % 32u)) & 1u) == 1u;
+}
+
+// Whether the selection lets this texel change. `w` comes from the position map.
+fn allowed(w: f32) -> f32 {
+    return select(1.0, f32(is_selected(w)), params.limit != 0u);
+}
+
 fn apply(texel: vec2i, cover: f32) {
     let old = textureLoad(before, texel, 0);
     let a = cover * params.color.a;
@@ -59,7 +73,7 @@ fn brush(@builtin(global_invocation_id) id: vec3u) {
         cover = textureLoad(coverage, texel).r;
     }
     let p = textureLoad(position_map, texel, 0);
-    if p.w > 0.0 {
+    if p.w > 0.0 && allowed(p.w) > 0.0 {
         let n = textureLoad(normal_map, texel, 0).xyz;
         for (var i = 0u; i < params.segment_count; i++) {
             let s = segments[i];
@@ -79,14 +93,41 @@ fn brush(@builtin(global_invocation_id) id: vec3u) {
     apply(texel, cover);
 }
 
+// Capsules in texel space, for the 2D view. Segment ends are texel coordinates, z is unused.
+@compute @workgroup_size(8, 8)
+fn brush_flat(@builtin(global_invocation_id) id: vec3u) {
+    let texel = texel_of(id);
+    var cover = 0.0;
+    if (tiles[id.z] & FRESH) == 0u {
+        cover = textureLoad(coverage, texel).r;
+    }
+    let p = vec2f(texel) + 0.5;
+    let open = allowed(textureLoad(position_map, texel, 0).w);
+    for (var i = 0u; i < params.segment_count; i++) {
+        let s = segments[i];
+        let ab = s.b.xy - s.a.xy;
+        let t = clamp(dot(p - s.a.xy, ab) / max(dot(ab, ab), 1e-20), 0.0, 1.0);
+        let r = mix(s.radius_a, s.radius_b, t);
+        let d = distance(p, s.a.xy + ab * t);
+        if d < r {
+            cover = max(cover, open * (1.0 - smoothstep(r * min(params.hardness, 0.98), r, d)));
+        }
+    }
+    textureStore(coverage, texel, vec4f(cover, 0.0, 0.0, 0.0));
+    apply(texel, cover);
+}
+
 @compute @workgroup_size(8, 8)
 fn fill(@builtin(global_invocation_id) id: vec3u) {
     let texel = texel_of(id);
     let w = textureLoad(position_map, texel, 0).w;
-    var cover = 0.0;
-    if w > 0.0 {
-        let triangle = u32(w) - 1u;
-        cover = f32((selected[triangle / 32u] >> (triangle % 32u)) & 1u);
-    }
-    apply(texel, cover);
+    apply(texel, f32(is_selected(w)));
+}
+
+// 1 where the selection lets paint through, written to `layer`. Zero when nothing is selected.
+@compute @workgroup_size(8, 8)
+fn select_map(@builtin(global_invocation_id) id: vec3u) {
+    let texel = texel_of(id);
+    let on = params.limit != 0u && is_selected(textureLoad(position_map, texel, 0).w);
+    textureStore(layer, texel, vec4f(f32(on)));
 }

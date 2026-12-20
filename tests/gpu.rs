@@ -2,12 +2,13 @@
 use glam::{UVec2, Vec2, Vec3};
 use lowglaze::{
     camera::Camera,
-    gpu::{Canvas, Gpu, Paint, PaintMode, Target, Viewport},
+    gpu::{Canvas, FlatView, Gpu, Paint, PaintMode, Target, Viewport, Wire},
     layers::{Blend, LayerImage, LayerInfo},
     mesh::Mesh,
     primitives::{cube, uv_sphere},
     regions::{Region, Regions},
-    stroke::{Segment, Stroke},
+    selection::{Change, Selection},
+    stroke::{FlatStroke, Segment, Stroke},
 };
 use std::time::Instant;
 
@@ -224,6 +225,106 @@ fn fill_stays_inside_the_face() {
     }
 }
 
+/// The 2D brush paints texels by distance in the texture, also outside islands and across tiles.
+#[test]
+fn flat_brush_paints_texels() {
+    let gpu = gpu();
+    let mesh = Mesh::from(cube(2.0));
+    let mut c = Canvas::new(&gpu, &mesh, 512, None);
+    let before = c.read_image(&gpu).unwrap();
+    let mut stroke = FlatStroke::default();
+    let segments: Vec<Segment> = [(4.0, 100.0), (60.0, 100.0), (200.0, 100.0)]
+        .iter()
+        .filter_map(|&(x, y)| stroke.move_to(Vec2::new(x, y), 6.0))
+        .collect();
+    // Two batches, one stroke.
+    assert!(c.paint_flat(&gpu, &segments[..2], &RED) > 0);
+    assert_eq!(c.paint_flat(&gpu, &segments[2..], &RED), 2, "one tile row, two tiles");
+    assert!(c.end_stroke(&gpu));
+    let img = c.read_image(&gpu).unwrap();
+    // Texel 2 lies left of the first island: the 2D brush ignores the surface.
+    for x in [2, 30, 127, 128, 200] {
+        assert!(is_red(img.get_pixel(x, 100)), "gap at {x}");
+    }
+    for (x, y) in [(150, 93), (150, 107), (207, 100), (300, 100)] {
+        assert!(!is_red(img.get_pixel(x, y)), "painted at {x}, {y}");
+    }
+    c.undo(&gpu);
+    assert!(c.read_image(&gpu).unwrap() == before);
+}
+
+#[test]
+fn flat_view_shows_texture_and_wire() {
+    let gpu = gpu();
+    let mesh = Mesh::from(cube(2.0));
+    let c = Canvas::new(&gpu, &mesh, 512, None);
+    let wire = Wire::new(&gpu, &mesh).unwrap();
+    let view = FlatView::new(&gpu, UVec2::splat(256));
+    // The texture square in the middle half of the view.
+    view.render(&gpu, &c, Some(&wire), Vec2::splat(64.0), 128.0);
+    let img = view.read_image(&gpu).unwrap();
+    assert_eq!(img.get_pixel(10, 10).0, [33, 36, 41, 255], "background");
+    assert_eq!(img.get_pixel(64 + 64, 64 + 1).0, [200, 200, 200, 255], "plain texture between islands");
+    // The left border of the first island, at u = 0.02.
+    let orange = |x: u32| {
+        let [r, g, b, _] = img.get_pixel(x, 64 + 20).0;
+        r > 220 && g < 190 && b < 120
+    };
+    assert!((64..=68).any(orange), "no island border");
+    assert!(!orange(64 + 20), "border inside the island");
+}
+
+/// With a selection, the 3D and the 2D brush change only the selected triangles and their padding.
+#[test]
+fn selection_limits_the_brush() {
+    let gpu = gpu();
+    let mesh = Mesh::from(cube(2.0));
+    let regions = Regions::build(&mesh);
+    let mut c = Canvas::new(&gpu, &mesh, 512, None);
+    let mut sel = Selection::new(mesh.indices.len() / 3);
+    sel.apply(Change::Replace, &regions.select(Region::Face, 0)); // +X
+    c.set_selection(&gpu, &sel);
+    let center = |face: usize| {
+        let uv = (0..6).map(|j| mesh.uvs[mesh.indices[face * 6 + j] as usize]).sum::<Vec2>() / 6.0 * 512.0;
+        (uv.x as u32, uv.y as u32)
+    };
+    let red_at = |c: &Canvas, (x, y): (u32, u32)| is_red(c.read_image(&gpu).unwrap().get_pixel(x, y));
+    // A dab on the corner reaches +X, +Y and +Z.
+    c.paint(&gpu, &[dab(Vec3::ONE, Vec3::ONE.normalize(), 2.5)], &RED);
+    c.end_stroke(&gpu);
+    assert!(red_at(&c, center(0)), "selected face");
+    assert!(!red_at(&c, center(1)) && !red_at(&c, center(2)), "other faces");
+    c.undo(&gpu);
+
+    // The 2D brush across the whole texture.
+    let mut stroke = FlatStroke::default();
+    let s: Vec<Segment> =
+        [(0.0, 256.0), (512.0, 256.0)].iter().filter_map(|&(x, y)| stroke.move_to(Vec2::new(x, y), 300.0)).collect();
+    c.paint_flat(&gpu, &s, &RED);
+    c.end_stroke(&gpu);
+    let img = c.read_image(&gpu).unwrap();
+    let right = (0..6).map(|j| mesh.uvs[mesh.indices[j] as usize].x * 512.0).fold(0.0, f32::max) as u32;
+    assert!(is_red(img.get_pixel(center(0).0, center(0).1)));
+    assert!(is_red(img.get_pixel(right + 4, center(0).1)), "padding of the selected island");
+    assert!(!is_red(img.get_pixel(right + 14, center(0).1)), "past the padding");
+    assert!(!is_red(img.get_pixel(center(4).0, center(4).1)), "other island");
+
+    // The map for the views follows the selection.
+    let view = FlatView::new(&gpu, UVec2::splat(512));
+    let tint = |c: &Canvas| {
+        view.render(&gpu, c, None, Vec2::ZERO, 512.0);
+        view.read_image(&gpu).unwrap().get_pixel(center(4).0, center(4).1).0
+    };
+    let plain = tint(&c);
+    sel.apply(Change::Add, &regions.select(Region::Face, 8)); // the face of triangle 8, at cell 4
+    c.set_selection(&gpu, &sel);
+    let picked = tint(&c);
+    assert!(picked[0] > plain[0] && picked[2] < plain[2], "{plain:?} -> {picked:?}");
+    sel.clear();
+    c.set_selection(&gpu, &sel);
+    assert_eq!(tint(&c), plain);
+}
+
 /// Saves a picture for a human and prints frame cost. Run with `--ignored --nocapture`.
 #[test]
 #[ignore]
@@ -238,6 +339,20 @@ fn speed_100k_triangles_2k() {
     }
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     println!("prepare {:?}", t.elapsed());
+    let t = Instant::now();
+    let wire = Wire::new(&gpu, &mesh).unwrap();
+    println!("UV wire {:?}", t.elapsed());
+    let flat = FlatView::new(&gpu, UVec2::new(1000, 1000));
+    let mut times = Vec::new();
+    for i in 0..60 {
+        let t = Instant::now();
+        flat.render(&gpu, &canvas, Some(&wire), Vec2::splat(40.0 - i as f32), 920.0 + i as f32 * 8.0);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        times.push(t.elapsed().as_secs_f32() * 1000.0);
+    }
+    times.sort_by(f32::total_cmp);
+    println!("2D view 1000x1000: median {:.2} ms, max {:.2} ms", times[30], times[59]);
+    flat.read_image(&gpu).unwrap().save("target/flat_view.png").unwrap();
     let size = UVec2::new(1600, 1000);
     let view = Viewport::new(&gpu, size);
     let mut cam = Camera::default();

@@ -9,5 +9,7 @@ pub mod palette;
 pub mod primitives;
 pub mod project;
 pub mod regions;
+pub mod selection;
 pub mod stroke;
 pub mod tiles;
+pub mod uv;

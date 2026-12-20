@@ -13,12 +13,16 @@ pub enum Action {
     Brush,
     Eraser,
     Fill,
+    Select,
     ResizeBrush,
     SmallerBrush,
     LargerBrush,
     PickColor,
     FrameModel,
     Lighting,
+    SelectAll,
+    InvertSelection,
+    ClearSelection,
 }
 
 const CTRL: Modifiers = Modifiers::COMMAND;
@@ -26,7 +30,7 @@ const CTRL_SHIFT: Modifiers = CTRL.plus(Modifiers::SHIFT);
 const NONE: Modifiers = Modifiers::NONE;
 
 /// Action, name in the settings file, title, default keys. Same order as the enum.
-const TABLE: [(Action, &str, &str, Modifiers, Key); 15] = [
+const TABLE: [(Action, &str, &str, Modifiers, Key); 19] = [
     (Action::Open, "open", "Open", CTRL, Key::O),
     (Action::Save, "save", "Save", CTRL, Key::S),
     (Action::SaveAs, "save_as", "Save as", CTRL_SHIFT, Key::S),
@@ -36,12 +40,16 @@ const TABLE: [(Action, &str, &str, Modifiers, Key); 15] = [
     (Action::Brush, "brush", "Brush", NONE, Key::B),
     (Action::Eraser, "eraser", "Eraser", NONE, Key::E),
     (Action::Fill, "fill", "Fill", NONE, Key::G),
+    (Action::Select, "select", "Select faces", NONE, Key::W),
     (Action::ResizeBrush, "resize_brush", "Brush size (hold)", NONE, Key::F),
     (Action::SmallerBrush, "smaller_brush", "Smaller brush", NONE, Key::OpenBracket),
     (Action::LargerBrush, "larger_brush", "Larger brush", NONE, Key::CloseBracket),
     (Action::PickColor, "pick_color", "Pick color", NONE, Key::S),
     (Action::FrameModel, "frame_model", "Frame model", NONE, Key::Home),
     (Action::Lighting, "lighting", "Lighting", NONE, Key::L),
+    (Action::SelectAll, "select_all", "Select all", NONE, Key::A),
+    (Action::InvertSelection, "invert_selection", "Invert selection", CTRL, Key::I),
+    (Action::ClearSelection, "clear_selection", "Clear selection", Modifiers::ALT, Key::A),
 ];
 
 impl Action {

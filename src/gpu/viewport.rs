@@ -66,6 +66,7 @@ impl Viewport {
                 params.as_entire_binding(),
                 wgpu::BindingResource::TextureView(&canvas.texture_view()),
                 wgpu::BindingResource::Sampler(&gpu.sampler),
+                wgpu::BindingResource::TextureView(&canvas.selection_view()),
             ],
         );
         let resolved = self.texture_view();

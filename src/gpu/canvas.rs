@@ -2,6 +2,7 @@ use super::{view, Gpu, Vertex, CANVAS_FORMAT};
 use crate::{
     layers::{LayerImage, LayerInfo},
     mesh::Mesh,
+    selection::Selection,
     stroke::Segment,
     tiles::{tiles_of, TileMap, PADDING, TILE},
 };
@@ -26,7 +27,8 @@ struct PaintParams {
     tiles_per_side: u32,
     tile_size: u32,
     mode: u32,
-    pad: [u32; 3],
+    limit: u32,
+    pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -105,6 +107,17 @@ impl Step {
     }
 }
 
+/// What a paint operation covers.
+#[derive(Clone, Copy)]
+enum Shape<'a> {
+    /// Capsules on the surface, in model space.
+    Surface(&'a [Segment]),
+    /// Capsules in texel space.
+    Flat(&'a [Segment]),
+    /// One bit per triangle.
+    Triangles(&'a [u32]),
+}
+
 /// GPU side of a tile list.
 struct TileList {
     buffer: wgpu::Buffer,
@@ -127,6 +140,11 @@ pub struct Canvas {
     no_mask: wgpu::Texture,
     /// All layers together.
     result: wgpu::Texture,
+    /// One bit per selected triangle, at least one word.
+    selection: wgpu::Buffer,
+    limited: bool,
+    /// 1 on texels the selection lets through, for the views.
+    selection_map: wgpu::Texture,
     /// Tiles reached by the current stroke.
     touched: Vec<bool>,
     undo: VecDeque<Step>,
@@ -179,6 +197,9 @@ impl Canvas {
             work: gpu.texture("work", size, Format::R32Uint, Usage::STORAGE_BINDING, 1),
             no_mask: gpu.texture("no mask", UVec2::ONE, CANVAS_FORMAT, Usage::TEXTURE_BINDING, 1),
             result: layer_texture(gpu, "result", resolution),
+            selection: gpu.upload(&[0; 4], BufferUsages::STORAGE),
+            limited: false,
+            selection_map: layer_texture(gpu, "selection", resolution),
             undo: VecDeque::new(),
             redo: Vec::new(),
         };
@@ -252,7 +273,31 @@ impl Canvas {
         };
         let list: Vec<u32> = (0..self.tiles.bounds.len() as u32).filter(reached).collect();
         if !list.is_empty() {
-            self.apply(gpu, &list, paint, segments, None);
+            self.apply(gpu, &list, paint, Shape::Surface(segments));
+        }
+        list.len()
+    }
+
+    /// Like `paint`, but the segments are in texel space and ignore the surface.
+    pub fn paint_flat(&mut self, gpu: &Gpu, segments: &[Segment], paint: &Paint) -> usize {
+        let side = self.tiles.side;
+        let mut used = vec![false; (side * side) as usize];
+        for s in segments {
+            let r = Vec2::splat(s.radius_a.max(s.radius_b));
+            let (a, b) = (Vec2::new(s.a[0], s.a[1]), Vec2::new(s.b[0], s.b[1]));
+            let (lo, hi) = ((a.min(b) - r) / TILE as f32, (a.max(b) + r) / TILE as f32);
+            if !lo.is_finite() || !hi.is_finite() || hi.min_element() < 0.0 || lo.max_element() >= side as f32 {
+                continue;
+            }
+            for y in (lo.y.max(0.0) as u32)..=(hi.y as u32).min(side - 1) {
+                for x in (lo.x.max(0.0) as u32)..=(hi.x as u32).min(side - 1) {
+                    used[(y * side + x) as usize] = true;
+                }
+            }
+        }
+        let list: Vec<u32> = (0..side * side).filter(|&i| used[i as usize]).collect();
+        if !list.is_empty() {
+            self.apply(gpu, &list, paint, Shape::Flat(segments));
         }
         list.len()
     }
@@ -266,11 +311,11 @@ impl Canvas {
         let mut bits = vec![0u32; (mesh.indices.len() / 3).div_ceil(32)];
         triangles.iter().for_each(|&t| bits[t as usize / 32] |= 1 << (t % 32));
         self.end_stroke(gpu);
-        self.apply(gpu, &list, paint, &[], Some(&bits));
+        self.apply(gpu, &list, paint, Shape::Triangles(&bits));
         self.end_stroke(gpu)
     }
 
-    fn apply(&mut self, gpu: &Gpu, tiles: &[u32], paint: &Paint, segments: &[Segment], selected: Option<&[u32]>) {
+    fn apply(&mut self, gpu: &Gpu, tiles: &[u32], paint: &Paint, shape: Shape) {
         let target = self.target_texture().clone();
         let mut enc = gpu.encoder();
         let mut list = tiles.to_vec();
@@ -287,33 +332,44 @@ impl Canvas {
             (true, PaintMode::Paint) => (2, [1.0; 3]),
             (true, PaintMode::Erase) => (2, [0.0; 3]),
         };
+        let (pipeline, data, segment_count) = match shape {
+            Shape::Surface(s) => (&gpu.brush, cast_slice(s), s.len()),
+            Shape::Flat(s) => (&gpu.brush_flat, cast_slice(s), s.len()),
+            Shape::Triangles(bits) => (&gpu.fill, cast_slice(bits), 0),
+        };
         let params = PaintParams {
             color: [r, g, b, paint.opacity],
             hardness: paint.hardness,
-            segment_count: segments.len() as u32,
+            segment_count: segment_count as u32,
             tiles_per_side: self.tiles.side,
             tile_size: TILE,
             mode,
-            pad: [0; 3],
+            limit: self.limited as u32,
+            pad: [0; 2],
         };
         let params = gpu.upload(bytes_of(&params), BufferUsages::UNIFORM);
         let tile_buffer = gpu.upload(cast_slice(&list), BufferUsages::STORAGE);
-        let shapes = gpu.upload(selected.map_or(cast_slice(segments), cast_slice), BufferUsages::STORAGE);
+        let shapes = gpu.upload(data, BufferUsages::STORAGE);
         let views = [&self.position_map, &self.normal_map, &self.before, &self.coverage, &target].map(view);
-        let mut items = vec![
-            (0, Tex(&views[0])),
-            (2, Tex(&views[2])),
-            (4, Tex(&views[4])),
-            (5, params.as_entire_binding()),
-            (7, tile_buffer.as_entire_binding()),
-        ];
-        let pipeline = if selected.is_some() {
-            items.push((8, shapes.as_entire_binding()));
-            &gpu.fill
-        } else {
-            items.extend([(1, Tex(&views[1])), (3, Tex(&views[3])), (6, shapes.as_entire_binding())]);
-            &gpu.brush
-        };
+        // Each entry point uses only some of the bindings.
+        let mut items = vec![(2, Tex(&views[2])), (4, Tex(&views[4])), (5, params.as_entire_binding())];
+        items.push((7, tile_buffer.as_entire_binding()));
+        match shape {
+            Shape::Surface(_) => items.extend([
+                (0, Tex(&views[0])),
+                (1, Tex(&views[1])),
+                (3, Tex(&views[3])),
+                (6, shapes.as_entire_binding()),
+                (8, self.selection.as_entire_binding()),
+            ]),
+            Shape::Flat(_) => items.extend([
+                (0, Tex(&views[0])),
+                (3, Tex(&views[3])),
+                (6, shapes.as_entire_binding()),
+                (8, self.selection.as_entire_binding()),
+            ]),
+            Shape::Triangles(_) => items.extend([(0, Tex(&views[0])), (8, shapes.as_entire_binding())]),
+        }
         let group = gpu.bind_at(pipeline.get_bind_group_layout(0), &items);
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -336,6 +392,48 @@ impl Canvas {
         let pixels = self.copy_tiles(gpu, &self.before, &tiles);
         self.push(Step::Pixels { texture: self.target_texture().clone(), tiles, pixels });
         true
+    }
+
+    // ---- Selection ----
+
+    /// While some triangles are selected, the brush changes only them. Fills are limited by the caller.
+    pub fn set_selection(&mut self, gpu: &Gpu, selection: &Selection) {
+        self.limited = !selection.is_empty();
+        self.selection = gpu.upload(cast_slice(selection.bits()), BufferUsages::STORAGE);
+        let all: Vec<u32> = (0..self.tiles.side * self.tiles.side).collect();
+        let params = PaintParams {
+            color: [0.0; 4],
+            hardness: 0.0,
+            segment_count: 0,
+            tiles_per_side: self.tiles.side,
+            tile_size: TILE,
+            mode: 0,
+            limit: self.limited as u32,
+            pad: [0; 2],
+        };
+        let params = gpu.upload(bytes_of(&params), BufferUsages::UNIFORM);
+        let tiles = gpu.upload(cast_slice(&all), BufferUsages::STORAGE);
+        let (positions, map) = (view(&self.position_map), view(&self.selection_map));
+        let items = [
+            (0, Tex(&positions)),
+            (4, Tex(&map)),
+            (5, params.as_entire_binding()),
+            (7, tiles.as_entire_binding()),
+            (8, self.selection.as_entire_binding()),
+        ];
+        let group = gpu.bind_at(gpu.select_map.get_bind_group_layout(0), &items);
+        let mut enc = gpu.encoder();
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&gpu.select_map);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(TILE / 8, TILE / 8, all.len() as u32);
+        }
+        gpu.submit(enc);
+    }
+
+    pub fn selection_view(&self) -> wgpu::TextureView {
+        view(&self.selection_map)
     }
 
     // ---- Compositing ----
